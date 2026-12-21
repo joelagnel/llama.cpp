@@ -23,6 +23,7 @@ struct qwen4exp_compute_type {
 };
 
 // the hc ops take one type for all their activation inputs
+// ggml_cast could return a view when the type does not change, then this helper is not needed [TAG_GGML_VERSION_MAJOR_UPDATE]
 static ggml_tensor * qwen4exp_to_type(ggml_context * ctx, ggml_tensor * x, ggml_type type) {
     return x->type == type ? x : ggml_cast(ctx, x, type);
 }
@@ -1402,8 +1403,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
     // the gate multiplies the F32 attention output
-    gate = gate->type == GGML_TYPE_F32 ? ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens) :
-        ggml_reshape_2d(ctx0, ggml_cast(ctx0, gate, GGML_TYPE_F32), n_embd_head * n_head, n_tokens);
+    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    ggml_set_type(gate, GGML_TYPE_F32);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
