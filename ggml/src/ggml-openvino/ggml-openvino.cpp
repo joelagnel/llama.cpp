@@ -3242,6 +3242,10 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     if (supported_types.find(op->type) == supported_types.end()) {
         return {false, "tensor type " + std::string(ggml_type_name(op->type)) + " is not supported"};
     }
+    // translate_cont only changes the layout, it does not convert the type (see ggml_set_type)
+    if (op->op == GGML_OP_CONT && op->type != op->src[0]->type) {
+        return {false, "CONT that converts the type is not supported"};
+    }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         auto * src = op->src[i];
         if (src == nullptr) {

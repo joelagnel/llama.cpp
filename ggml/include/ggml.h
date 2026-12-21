@@ -680,6 +680,7 @@ extern "C" {
     //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
     //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
     //
+    // on a CONT op, the copy also converts the input to the new type; check with ggml_backend_dev_supports_op, not every backend converts in a CONT
     // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
     // the result must not have memory yet (no_alloc context) and must not be a view
     GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);

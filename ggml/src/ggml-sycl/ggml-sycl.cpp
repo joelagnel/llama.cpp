@@ -8132,7 +8132,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                    (ggml_is_contiguous(op->src[0]) || ggml_is_contiguous(op));
         case GGML_OP_CONT:
-            return true;
+            // a CONT that converts the type (see ggml_set_type) is not supported
+            return op->type == op->src[0]->type;
         case GGML_OP_TRI:
             {
                 const ggml_tensor * src0 = op->src[0];

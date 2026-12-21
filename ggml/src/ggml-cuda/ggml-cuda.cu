@@ -3999,7 +3999,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
-            return true;
+            // a CONT can also convert between float types, see ggml_set_type()
+            return op->type == op->src[0]->type ||
+                ((op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) &&
+                 (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16));
         case GGML_OP_SOFT_MAX:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX_BACK: {

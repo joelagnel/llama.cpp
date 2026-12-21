@@ -2552,6 +2552,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
             break;
         case GGML_OP_CONT:
             {
+                // a CONT that converts the type (see ggml_set_type) is not supported
+                if (op->type != op->src[0]->type) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:

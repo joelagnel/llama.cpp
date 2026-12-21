@@ -1148,16 +1148,21 @@ struct test_cont : public test_case {
     const std::array<int64_t, 4> ne;
     bool use_view_slice;
     const std::array<int64_t, 4> permute;
+    const ggml_type type_dst;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, use_view_slice, permute);
+        if (type_dst == type) {
+            return VARS_TO_STR4(type, ne, use_view_slice, permute);
+        }
+        return VARS_TO_STR5(type, type_dst, ne, use_view_slice, permute);
     }
 
     test_cont(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 10, 10, 1},
             bool use_view_slice = false,
-            std::array<int64_t, 4> permute = {0, 0, 0, 0})
-        : type(type), ne(ne), use_view_slice(use_view_slice), permute(permute) {}
+            std::array<int64_t, 4> permute = {0, 0, 0, 0},
+            ggml_type type_dst = GGML_TYPE_COUNT)
+        : type(type), ne(ne), use_view_slice(use_view_slice), permute(permute), type_dst(type_dst == GGML_TYPE_COUNT ? type : type_dst) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -1180,6 +1185,9 @@ struct test_cont : public test_case {
         }
 
         ggml_tensor * out = ggml_cont(ctx, dst);
+        if (type_dst != type) {
+            ggml_set_type(out, type_dst);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -4399,6 +4407,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_cont(type_dst, {4, 65, 9, 2}, false, {0, 2, 1, 3}));
     }
     test_cases.emplace_back(new test_cont(GGML_TYPE_F16, {64, 9, 7, 1}, false, {0, 2, 1, 3}));
+
+    // CONT that converts the type (ggml_set_type)
+    test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {128, 8, 4, 1}, false, {0, 2, 1, 3}, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32,  {128, 8, 4, 1}, false, {0, 2, 1, 3}, GGML_TYPE_BF16));
 
     // transpose with i32 and CPY with reshape
     test_cases.emplace_back(new test_cont(GGML_TYPE_I32, {33, 17, 5, 19}, false, {1, 2, 3, 0}));

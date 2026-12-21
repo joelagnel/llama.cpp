@@ -1757,7 +1757,7 @@ enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx) {
 }
 
 void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type) {
-    GGML_ASSERT(tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID || tensor->op == GGML_OP_CONT);
     GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_BF16);
     GGML_ASSERT(tensor->data == NULL && tensor->buffer == NULL && tensor->view_src == NULL);
 

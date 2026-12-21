@@ -20084,7 +20084,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_DUP:
             {
                 ggml_type src0_type = op->src[0]->type;
-                ggml_type src1_type = op->src[1] != nullptr ? op->src[1]->type : src0_type;
+                // CONT and DUP write the result, a CONT can convert the type (see ggml_set_type)
+                ggml_type src1_type = op->src[1] != nullptr ? op->src[1]->type : op->type;
 
                 if (src0_type == GGML_TYPE_F32) {
                     switch (src1_type) {
