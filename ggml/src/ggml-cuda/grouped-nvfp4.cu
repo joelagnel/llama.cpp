@@ -22,6 +22,8 @@ void ggml_cuda_nvfp4_grouped_mul_mat_id(
 #include "unary.cuh"
 
 #include "cutlass/cutlass.h"
+#include "cutlass/numeric_types.h"
+#include <cuda_bf16.h>
 #include "cute/tensor.hpp"
 #include "cutlass/tensor_ref.h"
 #include "cutlass/epilogue/collective/default_epilogue.hpp"
@@ -50,8 +52,8 @@ constexpr int AlignmentA = 32;
 using ElementB     = cutlass::nv_float4_t<ElementInput>;
 using LayoutBTag   = cutlass::layout::ColumnMajor;
 constexpr int AlignmentB = 32;
-using ElementC     = float;
-using ElementD     = float;
+using ElementC     = cutlass::bfloat16_t; // the intermediate is bf16 (fp32 accumulate): half the traffic of the fp32 round trip
+using ElementD     = cutlass::bfloat16_t;
 using LayoutCTag   = cutlass::layout::RowMajor;
 constexpr int AlignmentC = 128 / cutlass::sizeof_bits<ElementC>::value;
 constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
@@ -167,7 +169,7 @@ static __global__ void k_build_groups(const int * __restrict__ counts, const int
         const int E, const int n_sets, const int N, const int K,
         uint8_t * __restrict__ a_q, uint8_t * __restrict__ sfa,
         const uint8_t * __restrict__ b0, const uint8_t * __restrict__ sfb0, const uint8_t * __restrict__ b1, const uint8_t * __restrict__ sfb1,
-        const int64_t sfb_bytes, float * __restrict__ d, const int64_t d_set_stride,
+        const int64_t sfb_bytes, __nv_bfloat16 * __restrict__ d, const int64_t d_set_stride,
         void ** ptr_a, void ** ptr_b, void ** ptr_sfa, void ** ptr_sfb, void ** ptr_c, void ** ptr_d,
         StrideA * stride_a, StrideB * stride_b, StrideC * stride_c, StrideD * stride_d, LayoutSFA * layout_sfa, LayoutSFB * layout_sfb,
         UnderlyingProblem * problems) {
@@ -262,7 +264,7 @@ static __global__ void k_repack_w(const char * __restrict__ src0, const int64_t 
 // ---- output: acc * row scale * expert weight scale (+ GLU), scattered to dst ----
 
 template <ggml_type type_dst, bool fused>
-static __global__ void k_epilogue(const int * __restrict__ n_valid, const float * __restrict__ d_up, const float * __restrict__ d_gate, const float * __restrict__ rscale,
+static __global__ void k_epilogue(const int * __restrict__ n_valid, const __nv_bfloat16 * __restrict__ d_up, const __nv_bfloat16 * __restrict__ d_gate, const float * __restrict__ rscale,
         const int * __restrict__ pair_of_row, const int * __restrict__ expert_of_row,
         const float * __restrict__ xs, const float * __restrict__ gs, const int N, const int n_used,
         char * __restrict__ dst, const size_t nb0, const size_t nb1, const size_t nb2, const ggml_glu_op op, const float limit) {
@@ -280,10 +282,10 @@ static __global__ void k_epilogue(const int * __restrict__ n_valid, const float 
     const float sg  = gs ? gs[e] : 1.0f;
     char * out = dst + slot*nb1 + (int64_t) token*nb2;
     for (int j = threadIdx.x; j < N; j += blockDim.x) {
-        const float up = d_up[(int64_t) p*N + j] * rs * sx;
+        const float up = __bfloat162float(d_up[(int64_t) p*N + j]) * rs * sx;
         float v = up;
         if constexpr (fused) {
-            const float gate = d_gate[(int64_t) p*N + j] * rs * sg;
+            const float gate = __bfloat162float(d_gate[(int64_t) p*N + j]) * rs * sg;
             v = ggml_cuda_op_glu_single(op, gate, up, limit);
         }
         *(dst_t *) (out + j*nb0) = ggml_cuda_cast<dst_t>(v);
@@ -480,7 +482,7 @@ void ggml_cuda_nvfp4_grouped_mul_mat_id(
     const size_t sfa_cap = ((size_t) R + 128 * (size_t) E) * (K/16) + 1024;
     ggml_cuda_pool_alloc<uint8_t> sfa(pool, sfa_cap);
     const int64_t d_set_stride = R * N;
-    ggml_cuda_pool_alloc<float> d(pool, (size_t) n_sets * d_set_stride);
+    ggml_cuda_pool_alloc<__nv_bfloat16> d(pool, (size_t) n_sets * d_set_stride);
 
     ggml_cuda_pool_alloc<UnderlyingProblem> problems(pool, G);
     ggml_cuda_pool_alloc<void *> ptr_a(pool, G), ptr_b(pool, G), ptr_sfa(pool, G), ptr_sfb(pool, G), ptr_c(pool, G), ptr_d(pool, G);
@@ -558,7 +560,7 @@ void ggml_cuda_nvfp4_grouped_mul_mat_id(
 
     const float * xs = fusion && fusion->x_scale    ? (const float *) fusion->x_scale->data    : nullptr;
     const float * gs = fusion && fusion->gate_scale ? (const float *) fusion->gate_scale->data : nullptr;
-    const float * d_gate = fused ? d.get() + d_set_stride : nullptr;
+    const __nv_bfloat16 * d_gate = fused ? d.get() + d_set_stride : nullptr;
     const ggml_glu_op op = fusion ? fusion->glu_op : GGML_GLU_OP_SWIGLU;
     const float limit    = fusion ? fusion->glu_limit : 0.0f;
 
