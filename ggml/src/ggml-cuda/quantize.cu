@@ -345,6 +345,83 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 }
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
+
+// NVFP4 activations for the grouped expert GEMM: one block per gathered row, linear outputs (the scale factors are swizzled by the caller).
+// row r reads the activations of its (token, slot) pair: q gets 8 bytes per 16 values (the block_nvfp4 packing), codes one UE4M3 scale per 16.
+template <typename src_t>
+static __global__ void quantize_nvfp4_rows(
+        const src_t * __restrict__ x, const int32_t * __restrict__ pair_of_row, uint8_t * __restrict__ q, uint8_t * __restrict__ codes,
+        float * __restrict__ rscale, const int64_t ne00, const int64_t s11, const int64_t s12, const int64_t ne11, const int n_expert_used) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    const int64_t r     = blockIdx.x;
+    const int     pair  = pair_of_row[r];
+    const int64_t token = pair / n_expert_used;
+    const int64_t slot  = pair % n_expert_used;
+    const src_t * __restrict__ x_row = x + token*s12 + (ne11 > 1 ? slot*s11 : 0);
+
+    float amax = 0.0f;
+    for (int64_t i0 = threadIdx.x; i0 < ne00; i0 += blockDim.x) {
+        amax = fmaxf(amax, fabsf(ggml_cuda_cast<float>(x_row[i0])));
+    }
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+
+    __shared__ float warp_amax[CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    if (lane == 0) {
+        warp_amax[warp] = amax;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        amax = threadIdx.x < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = warp_reduce_max<WARP_SIZE>(amax);
+        if (lane == 0) {
+            warp_amax[0] = amax / (6.0f * 448.0f);
+            rscale[r] = warp_amax[0];
+        }
+    }
+    __syncthreads();
+    const float row_scale = warp_amax[0];
+
+    const int64_t n_sub = ne00 / QK_NVFP4_SUB;
+    for (int64_t isb = threadIdx.x; isb < n_sub; isb += blockDim.x) {
+        float vals[QK_NVFP4_SUB];
+#pragma unroll
+        for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+            vals[k] = ggml_cuda_cast<float>(x_row[isb*QK_NVFP4_SUB + k]);
+        }
+        uint32_t q0;
+        uint32_t q1;
+        const uint8_t fp8_code = quantize_nvfp4_subblock(vals, row_scale, q0, q1);
+        uint32_t * qo = reinterpret_cast<uint32_t *>(q + r*(ne00/2) + isb*8);
+        qo[0] = q0;
+        qo[1] = q1;
+        codes[r*n_sub + isb] = fp8_code;
+    }
+#else
+    GGML_UNUSED_VARS(x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+    NO_DEVICE_CODE; // Blackwell NVFP4 activations only.
+#endif // defined(BLACKWELL_MMA_AVAILABLE)
+}
+
+void ggml_cuda_quantize_nvfp4_rows(const void * x, ggml_type type_x, const int32_t * pair_of_row, uint8_t * q, uint8_t * codes, float * rscale,
+        int64_t ne00, int64_t s11, int64_t s12, int64_t ne11, int n_expert_used, int64_t n_rows, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 64 == 0);
+    const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const dim3 grid((unsigned) n_rows, 1, 1);
+    switch (type_x) {
+        case GGML_TYPE_F32:
+            quantize_nvfp4_rows<float><<<grid, block, 0, stream>>>((const float *) x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+            break;
+        case GGML_TYPE_BF16:
+            quantize_nvfp4_rows<nv_bfloat16><<<grid, block, 0, stream>>>((const nv_bfloat16 *) x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+            break;
+        default:
+            GGML_ABORT("unsupported src type");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <typename src_t, bool scatter, bool use_aligned_float8>
 static __global__ void quantize_mmq_nvfp4(

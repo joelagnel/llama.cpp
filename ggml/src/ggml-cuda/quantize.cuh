@@ -136,3 +136,6 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+void ggml_cuda_quantize_nvfp4_rows(const void * x, ggml_type type_x, const int32_t * pair_of_row, uint8_t * q, uint8_t * codes, float * rscale,
+        int64_t ne00, int64_t s11, int64_t s12, int64_t ne11, int n_expert_used, int64_t n_rows, cudaStream_t stream);
