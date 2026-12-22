@@ -327,6 +327,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_ragged(
 
     GGML_ASSERT(conv_states_all->ne[0] == channels*n_hist);
     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_tokens && x->ne[2] == 1);
+
+    // the history is F32; with BF16 activations the ragged path converts its tokens at this boundary
+    if (x->type != GGML_TYPE_F32) {
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+    }
+
     // the first conv's tables, or the second conv's if it has another window width
     const bool    second  = n_conv != inp->rag_n_conv;
     ggml_tensor * rag_in  = second ? inp->rag_conv_in_p   : inp->rag_conv_in;
@@ -405,6 +411,17 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_ragged(
     const int64_t g0  = g->ne[0];
 
     GGML_ASSERT(q->ne[2] == n_tokens && q->ne[3] == 1 && s->ne[3] == n_seqs);
+
+    // the ragged gdn op reads F32 tokens; with BF16 activations they are converted at this boundary
+    if (q->type != GGML_TYPE_F32) {
+        q = ggml_cast(ctx0, q, GGML_TYPE_F32);
+    }
+    if (k->type != GGML_TYPE_F32) {
+        k = ggml_cast(ctx0, k, GGML_TYPE_F32);
+    }
+    if (v->type != GGML_TYPE_F32) {
+        v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+    }
 
     // the pending inputs of the cells, see build_recurrent_attn_replay
     ggml_tensor * ck  = nullptr;
