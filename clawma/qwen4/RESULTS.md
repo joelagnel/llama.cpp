@@ -101,20 +101,73 @@ Stage 0 (KL divergence on 96 positions of real coding trajectories):
 
 | Configuration | KL all, raw / net of BF16 repeat floor | KL p95, net | Same top token | Status |
 |---|---|---|---|---|
-| Clawma Q4_K_XL | 0.0315 / 0.0234 | 0.101 | 90.6% (100% on 28 high-confidence positions) | GREEN |
+| Clawma Q4_K_XL (MTP Q4_K, 3 drafts) | 0.0315 / 0.0234 | 0.101 | 90.6% (100% on 28 high-confidence positions) | GREEN |
 | HyperFlare FP4-Local | pending | | | |
 | llama.cpp BF16 | pending | | | |
 
-Stage 1 (IFBench, BFCL, AA-Omniscience Public, Terminal-Bench 2.1): pending.
+Stage 1 (standard profile, HLE pending), against the native BF16 reference:
+
+| Part | Clawma Q4_K_XL | BF16 reference | Status |
+|---|---|---|---|
+| IFBench (60 x 2) | 41.7% (50/120) | 48.3% | GREEN (z = -1.62; yellow at -1.80) |
+| BFCL single turn (25) | 96% (24/25) | 98.5% | GREEN |
+| AA-Omniscience Public (150) | accuracy 12.7%, hallucination 13.7%, attempt rate 27% | hallucination 13.1% | GREEN |
+| Terminal-Bench 2.1 (8) | 7/8, coding token ratio 1.00 | | GREEN |
+| Verbosity (output tokens vs BF16) | 0.86x | gates at 0.50x and 1.20x | GREEN |
+| Validity (failed requests) | 0% | | GREEN |
+| Overall | | | **GREEN** |
+
+HyperFlare FP4-Local and llama.cpp BF16 are queued.
 
 ## Draft model study
 
-Pending. Candidates being screened on clawma-0.1 (Q4_K_XL target, one slot, SpeedBench C=1, server-reported acceptance):
+Decision: clawma-0.1 keeps the MTP Q4_K head with 3 drafts. It is the best draft for agent traffic, ties under concurrency, and loses only on single-request long output.
 
-- MTP heads from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): Q4_K (current), Q8_0, BF16, and Q8_0 with `output.weight` requantized to Q2_K (the [DGX Spark Qwen4 recipe](https://github.com/MichaelS1011/Qwen4-35B-A3B-DGX-Spark-Recipe)). Each at `--spec-draft-n-max` 3 to 6, with and without `--spec-draft-p-min 0.3`.
-- DFlash2 drafters [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) and [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), reconverted with the current converter so the GGUF records the `attn_input` feature tap the drafters were trained on. The earlier DFlash2 result in [DEADENDS.md](../DEADENDS.md) used Unsloth's GGUF, which lacks that key, so llama.cpp fed the drafter the wrong hidden state (see [#33695](https://github.com/ggml-org/llama.cpp/pull/33695)).
+Screen: clawma-0.1, Q4_K_XL target, one slot, SpeedBench coding C=1 (10 requests), acceptance from the server log. MTP heads come from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF); the Q8_0 + Q2_K output head follows the [DGX Spark Qwen4 recipe](https://github.com/MichaelS1011/Qwen4-35B-A3B-DGX-Spark-Recipe). The DFlash2 drafters [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) and [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) were reconverted with the current converter, so the GGUF records the `attn_input` feature tap they were trained on.
 
-The winner will be rerun through the full suite on clawma-0.1 and on upstream llama.cpp.
+| Draft | n-max | p-min | tok/s per user | Acceptance |
+|---|---|---|---|---|
+| DFlash2 RadixArk Q8_0 | 5 | 0 | **120.6** | 52.4% |
+| DFlash2 RadixArk Q8_0 | 7 | 0 | 120.6 | 39.0% |
+| DFlash2 incoai Q8_0 | 7 | 0 | 117.4 | 39.0% |
+| DFlash2 RadixArk Q8_0 | 4 | 0 | 117.0 | 54.2% |
+| DFlash2 incoai Q8_0 | 4 | 0 | 115.2 | 57.8% |
+| MTP Q4_K | 5 | 0.3 | 111.7 | 55.4% |
+| MTP Q4_K (current) | 3 | 0 | 110.5 | 63.8% |
+| MTP Q8_0 | 5 | 0 | 109.7 | 48.5% |
+| DFlash2 RadixArk Q8_0 | 3 | 0 | 108.1 | 62.8% |
+| MTP Q8_0 | 5 | 0.3 | 107.8 | 48.1% |
+| MTP Q8_0 | 4 | 0 | 106.7 | 54.7% |
+| MTP Q8_0, output Q2_K | 5 | 0.3 | 104.7 | 48.4% |
+| MTP Q8_0 | 3 | 0 | 104.3 | 62.1% |
+| MTP Q8_0, output Q2_K | 4 | 0 | 103.3 | 49.8% |
+| MTP Q8_0, output Q2_K | 6 | 0.3 | 102.8 | 43.9% |
+| MTP Q8_0, output Q2_K | 5 | 0 | 102.4 | 45.2% |
+| MTP Q8_0, output Q2_K | 3 | 0 | 98.3 | 59.0% |
+| MTP BF16 | 3 | 0 | 97.7 | 64.4% |
+| MTP BF16 | 5 | 0.3 | 96.7 | 50.4% |
+
+An earlier sweep of the MTP Q4_K head by draft length (`p-min 0`) gave 105.6 to 107.8 tok/s at n=3, 107.8 at n=4, 107.6 at n=5, 107.3 at n=6 and 100.1 at n=7.
+
+The best screened draft, RadixArk DFlash2 at n=5, through the full suite (the 4-parallel-replay phase was stopped once the decision was made):
+
+| Test | MTP Q4_K, 3 drafts | DFlash2 RadixArk, 5 drafts |
+|---|---|---|
+| SpeedBench C=1, per user | 107.8 | **121.9** |
+| SpeedBench C=4, aggregate | 179.0 | 182.2 |
+| SpeedBench C=16, aggregate | 275.0 | 274.6 |
+| AgentPerf single, output | **111.6** | 93.7 |
+| AgentPerf single, end to end | **75.4** | 67.7 |
+| AgentPerf single, TTFT p50 / p95 | 449 / 2,282 ms | 428 / 2,176 ms |
+| Cold 8k prefill (default batch) | 2,098 | 2,188 |
+| Draft acceptance | 79% (all suite requests) | 49.6% SpeedBench, 43.6% AgentPerf |
+
+Findings:
+
+- The precision of the MTP head does not change acceptance: Q4_K, Q8_0 and BF16 all accept 62 to 64% at n=3. A larger head only adds cost per draft step, so Q4_K is the best MTP head. Longer MTP chains are flat up to n=6 and lose at n=7.
+- DFlash2 drafts a block in one pass, so it gains from longer drafts up to n=5. It wins on long single-request output (+13%) but loses on agent traffic (-10% end to end), where contexts are long, turns are short and its acceptance falls to 44%.
+- The earlier DFlash2 dead end in [DEADENDS.md](../DEADENDS.md) (25 to 31% acceptance) came from Unsloth's DFlash2 GGUF. It lacks the `dflash.target_feature_tap` key, so llama.cpp fed the drafter the wrong hidden state ([#33695](https://github.com/ggml-org/llama.cpp/pull/33695)).
+- Against HyperFlare, the draft is not the gap: Clawma's MTP-3 yields about 3.37 tokens per step and HyperFlare about 3.73. HyperFlare's lead comes from cheaper decode steps and faster prefill.
 
 ## Benchmark settings
 
