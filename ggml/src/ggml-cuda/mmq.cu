@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
+#include "grouped-nvfp4.cuh"
 #include "mmid.cuh"
 
 #include <climits>
@@ -181,6 +182,11 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    if (ids && ggml_cuda_nvfp4_grouped_usable(ctx, src0, src1, ids, dst, fusion)) {
+        ggml_cuda_nvfp4_grouped_mul_mat_id(ctx, src0, src1, ids, dst, fusion);
+        return;
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
