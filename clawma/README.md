@@ -1,6 +1,8 @@
-# Clawma.cpp
+# CLAWMA.cpp — OpenCLAW Model Acceleration
 
-An optimized, well-understood llama.cpp tree and the harness around it. Current focus: **Qwen4-35B-A3B on a DGX Spark (GB10, sm_121a)**.
+A llama.cpp fork: an optimized, well-understood llama.cpp tree and the harness around it. It closely tracks upstream master, carries out-of-tree PRs and kernel work until they land upstream, and measures every change. Current focus: **Qwen4-35B-A3B on a DGX Spark (GB10, sm_121a)**.
+
+Start here: [RECIPES.md](RECIPES.md) to run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in.
 
 Two goals:
 
@@ -13,6 +15,10 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 
 | File | What it is |
 |---|---|
+| [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, and the comparison with upstream llama.cpp and HyperFlare |
+| [PATCHES.md](PATCHES.md) | Every patch in the release: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
+| [METHODOLOGY.md](METHODOLOGY.md) | How the tree tracks upstream, where optimizations come from (OOT PRs, FlashInfer and CUTLASS kernels), the loop and acceptance gates, upstreaming |
+| [RUN.md](RUN.md) | Short run guide (superseded by RECIPES.md for clawma-0.1) |
 | [BASELINE.md](BASELINE.md) | Measured numbers: where prefill and decode time goes, the gap to HyperFlare, reference results, slots marked `TBD` for the final suite |
 | [AGENTS.md](AGENTS.md) | The improvement loop, commands, measurement rules and acceptance gates |
 | [DEADENDS.md](DEADENDS.md) | What was tried that measured neutral, negative or inaccurate, with numbers |
