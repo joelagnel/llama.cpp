@@ -15,6 +15,7 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 
 | File | What it is |
 |---|---|
+| [qwen4/RESULTS.md](qwen4/RESULTS.md) | Qwen4-35B-A3B results: performance of clawma-0.1, upstream llama.cpp and HyperFlare, speculative decoding statistics, accuracy against BF16, AA accuracy battery, draft model study |
 | [CHECKPOINTS.md](CHECKPOINTS.md) | Every Qwen4-35B-A3B checkpoint considered: original weights, ModelOpt and other NVFP4 releases, GGUFs, local conversions, measured accuracy |
 | [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, and the comparison with upstream llama.cpp and HyperFlare |
 | [PATCHES.md](PATCHES.md) | Inventory of every patch considered (applied, already upstream, candidates not applied, dropped), and for each applied one: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
