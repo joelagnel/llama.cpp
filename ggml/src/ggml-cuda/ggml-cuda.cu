@@ -1963,6 +1963,31 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+
+#include <nvtx3/nvToolsExt.h>
+
+// GGML_CUDA_NVTX=1: wrap each graph node's launches in an NVTX range named "<OP> <tensor name>" for nsys attribution.
+static bool ggml_cuda_nvtx_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_NVTX") != nullptr;
+    return enabled;
+}
+
+struct ggml_cuda_nvtx_scope {
+    bool on;
+    explicit ggml_cuda_nvtx_scope(const ggml_tensor * node) : on(ggml_cuda_nvtx_enabled()) {
+        if (on) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "%s %s | %s", ggml_op_name(node->op), node->name, node->src[0] ? node->src[0]->name : "-");
+            nvtxRangePushA(buf);
+        }
+    }
+    ~ggml_cuda_nvtx_scope() {
+        if (on) {
+            nvtxRangePop();
+        }
+    }
+};
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2766,6 +2791,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                ggml_cuda_nvtx_scope nvtx_scope(node);
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
