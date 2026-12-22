@@ -9,14 +9,25 @@ Clawma.cpp is llama.cpp (master `06a0bf671` plus the commits in this tree) tuned
 
 ## Checkpoint
 
-Target: unsloth `Qwen4-35B-A3B-UD-Q4_K_XL` (2 GGUF shards, 33.8 GiB). Draft: `mtp-Qwen4-35B-A3B-Q4_K.gguf`, the MTP head. Put both in one directory. NVFP4 GGUFs run but are less accurate than Q4_K_XL and Q4_K_M (mean KLD 0.083-0.101 vs 0.038-0.040 against Q8_0, see `BASELINE.md`), so the baseline uses Q4_K_XL.
+Everything comes from the public `unsloth/Qwen4-35B-A3B-GGUF` repository:
+
+```
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir $M
+hf download unsloth/Qwen4-35B-A3B-GGUF "MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf" --local-dir $M
+```
+
+- Target: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (2 shards, 33.8 GiB). Pass the first shard to `-m`; the second is picked up from the same directory.
+- Draft (MTP head): `MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf` (1.7 GiB). Our measured runs used a Q4_K quantization of the MTP head (1.5 GiB) that is not published; the Q6_K file is the closest public one, so draft acceptance and speed can differ slightly from the numbers in `BASELINE.md`. `MTP/mtp-Qwen4-35B-A3B-BF16.gguf` plus `llama-quantize` makes any other quantization.
+- NVFP4 GGUFs run but are less accurate than Q4_K_XL and Q4_K_M (mean KLD 0.083-0.101 vs 0.038-0.040 against Q8_0, see `BASELINE.md`), so the baseline uses Q4_K_XL.
 
 ## Build
 
 ```
-cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=<your GPU arch>
 cmake --build build -j --target llama-server llama-perplexity llama-bench
 ```
+
+`<your GPU arch>` is `121a-real` on DGX Spark (GB10). This tree was built and run only on DGX Spark (Linux aarch64, CUDA 13), not on Windows or N1X; on Windows use the same options with your usual generator (Visual Studio or Ninja) and architecture, and tell us what breaks.
 
 ## Run
 
@@ -31,6 +42,7 @@ LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 build/bin/llama-server \
   --chat-template-kwargs '{"preserve_thinking": true}' --host 127.0.0.1 --port 8080
 ```
 
+- Windows PowerShell: set the variables first, `$env:LLAMA_RAGGED=1; $env:LLAMA_RS_REPLAY=1`, then run `build\bin\llama-server.exe` with the same flags; use `-m` and `-md` paths in your own model directory.
 - `-np 1 -c 65536` for single-user use; `-np 16 -c 262144` for concurrency.
 - `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 -kvu` turn on ragged batching. Keep all three together.
 - `--spec-draft-vocab` takes the trimmed draft vocabulary (`clawma/vocab-65536.json`; `vocab-106000.json` is the larger list). The lists were partly built from SpeedBench coding prompts, so the SpeedBench gain is workload-specific.
@@ -39,7 +51,7 @@ LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 build/bin/llama-server \
 
 ## Benchmarks and accuracy
 
-`clawma/bench/run_suite.sh` runs SpeedBench (AIPerf) at C=1/4/16, AA AgentPerf single and 4 parallel replays, and a cold 8k prefill; see `clawma/bench/env.sh` for the paths it needs. `clawma/bench/run_accuracy.sh` runs wikitext-2 perplexity and KL divergence against a reference logits file (`--kl-divergence-base`). Every commit message lists its performance and accuracy numbers.
+`clawma/bench/run_suite.sh` runs SpeedBench (AIPerf) at C=1/4/16, AA AgentPerf single and 4 parallel replays, and a cold 8k prefill; see `clawma/bench/env.sh` for the paths it needs. `clawma/bench/run_accuracy.sh` runs wikitext-2 perplexity and KL divergence against a reference logits file (`--kl-divergence-base`). Commit messages carry the stack-level performance and accuracy numbers (per-commit suites were not run).
 
 ## Honest summary versus HyperFlare (Spark)
 
