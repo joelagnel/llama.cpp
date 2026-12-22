@@ -118,9 +118,11 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int                  il);
 
     // conv output of the input above: [channels, n_tokens + n_conv*(n_seqs - 1), 1] -> [channels, n_tokens, 1]
+    // n_conv: the window width of the conv, to pick its tables if the model has two (-1: the first conv)
     ggml_tensor * build_conv_out_ragged(
             llm_graph_input_rs * inp,
-            ggml_tensor *        conv_out);
+            ggml_tensor *        conv_out,
+            int64_t              n_conv = -1);
 
     ggml_tensor * build_recurrent_attn_ragged(
             llm_graph_input_rs * inp,

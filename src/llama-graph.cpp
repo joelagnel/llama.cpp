@@ -587,59 +587,72 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_rs::set_input_rag(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     const int64_t n_seqs = ubatch->n_seqs;
-    const int64_t n_conv = rag_n_conv;
-    const int64_t n_hist = rag_conv_hist->ne[0]/n_seqs;
 
     GGML_ASSERT(ubatch->is_ragged());
     GGML_ASSERT(ggml_backend_buffer_is_host(rag_seq->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rag_conv_in->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rag_conv_out->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rag_conv_hist->buffer));
 
     int32_t * seq  = (int32_t *) rag_seq->data;
-    int32_t * in   = (int32_t *) rag_conv_in->data;
-    int32_t * out  = (int32_t *) rag_conv_out->data;
-    int32_t * hist = (int32_t *) rag_conv_hist->data;
     int32_t * pend = rag_pend ? (int32_t *) rag_pend->data : nullptr;
 
-    int64_t i0 = 0;
-    for (int64_t s = 0; s < n_seqs; ++s) {
-        const int64_t n     = ubatch->seq_tokens[s];
-        const int64_t n_rep = has_rep ? mctx->get_rs_rep(s) : 0;
-        GGML_ASSERT(n_rep <= n_pend);
+    // one pass per conv window width: the first conv (the delta-net conv), then the second if the model has one
+    const auto fill_conv = [&](int64_t n_conv, ggml_tensor * in_t, ggml_tensor * out_t, ggml_tensor * hist_t, bool first) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(in_t->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(out_t->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(hist_t->buffer));
 
-        // must match the rule in llama_memory_recurrent::find_slot
-        const bool keep = has_rep && n >= 2 && n <= n_pend;
+        const int64_t n_hist = hist_t->ne[0]/n_seqs;
 
-        seq[4*s + 0] = n_rep;
-        seq[4*s + 1] = i0;
-        seq[4*s + 2] = n;
-        seq[4*s + 3] = keep;
+        int32_t * in   = (int32_t *) in_t->data;
+        int32_t * out  = (int32_t *) out_t->data;
+        int32_t * hist = (int32_t *) hist_t->data;
 
-        // first conv input column of this seq
-        const int64_t b0 = i0 + s*n_conv;
+        int64_t i0 = 0;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            const int64_t n     = ubatch->seq_tokens[s];
+            const int64_t n_rep = has_rep ? mctx->get_rs_rep(s) : 0;
+            GGML_ASSERT(n_rep <= n_pend);
 
-        // the source columns are the histories of all the seqs, then all the tokens
-        // the history is [window | pending]: the window after the kept tokens
-        for (int64_t c = 0; c < n_conv; ++c) {
-            in[b0 + c] = s*n_hist + n_rep + c;
+            // must match the rule in llama_memory_recurrent::find_slot
+            const bool keep = has_rep && n >= 2 && n <= n_pend;
+
+            if (first) {
+                seq[4*s + 0] = n_rep;
+                seq[4*s + 1] = i0;
+                seq[4*s + 2] = n;
+                seq[4*s + 3] = keep;
+            }
+
+            // first conv input column of this seq
+            const int64_t b0 = i0 + s*n_conv;
+
+            // the source columns are the histories of all the seqs, then all the tokens
+            // the history is [window | pending]: the window after the kept tokens
+            for (int64_t c = 0; c < n_conv; ++c) {
+                in[b0 + c] = s*n_hist + n_rep + c;
+            }
+            for (int64_t t = 0; t < n; ++t) {
+                in[b0 + n_conv + t] = n_hist*n_seqs + i0 + t;
+                out[i0 + t]         = b0 + t;
+            }
+
+            // keep: the window, then the new tokens stay pending. else the last n_conv columns
+            for (int64_t j = 0; j < n_hist; ++j) {
+                hist[s*n_hist + j] = keep ? b0 + std::min(j, n_conv + n - 1) : b0 + n + std::min(j, n_conv - 1);
+            }
+
+            // the first n_pend tokens, only used when keep
+            for (int64_t t = 0; first && pend && t < n_pend; ++t) {
+                pend[s*n_pend + t] = i0 + std::min(t, n - 1);
+            }
+
+            i0 += n;
         }
-        for (int64_t t = 0; t < n; ++t) {
-            in[b0 + n_conv + t] = n_hist*n_seqs + i0 + t;
-            out[i0 + t]         = b0 + t;
-        }
+    };
 
-        // keep: the window, then the new tokens stay pending. else the last n_conv columns
-        for (int64_t j = 0; j < n_hist; ++j) {
-            hist[s*n_hist + j] = keep ? b0 + std::min(j, n_conv + n - 1) : b0 + n + std::min(j, n_conv - 1);
-        }
+    fill_conv(rag_n_conv, rag_conv_in, rag_conv_out, rag_conv_hist, true);
 
-        // the first n_pend tokens, only used when keep
-        for (int64_t t = 0; pend && t < n_pend; ++t) {
-            pend[s*n_pend + t] = i0 + std::min(t, n - 1);
-        }
-
-        i0 += n;
+    if (rag_n_conv_p > 0) {
+        fill_conv(rag_n_conv_p, rag_conv_in_p, rag_conv_out_p, rag_conv_hist_p, false);
     }
 }
 
@@ -4592,6 +4605,16 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rag_conv_out  = new_input("rs_rag_conv_out", n_tokens, 1);
         inp->rag_conv_hist = new_input("rs_rag_conv_hist", n_hist*n_seqs, 1);
         inp->rag_pend      = inp->has_rep ? new_input("rs_rag_pend", inp->n_pend*n_seqs, 1) : nullptr;
+
+        const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
+        if (n_conv_p > 0 && n_conv_p != n_conv) {
+            const int64_t n_hist_p = inp->has_rep ? n_conv_p + inp->n_pend : n_conv_p;
+
+            inp->rag_n_conv_p    = n_conv_p;
+            inp->rag_conv_in_p   = new_input("rs_rag_conv_in_p", n_tokens + n_conv_p*n_seqs, 1);
+            inp->rag_conv_out_p  = new_input("rs_rag_conv_out_p", n_tokens, 1);
+            inp->rag_conv_hist_p = new_input("rs_rag_conv_hist_p", n_hist_p*n_seqs, 1);
+        }
     }
 
     return inp;

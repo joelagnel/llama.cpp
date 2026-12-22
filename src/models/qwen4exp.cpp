@@ -1419,16 +1419,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const auto * mctx_cur = inp ? inp->mctx : nullptr;
 
     // without memory, the ubatch is one sequence that starts from a zero state
+    // ragged: the token tensors hold the tokens of all the seqs in one row, only the states are per seq [TAG_RECURRENT_RAGGED]
+    const bool    ragged       = inp && ubatch.is_ragged();
     const int64_t d_inner      = hparams.ssm_d_inner;
-    const int64_t n_seqs       = inp ? ubatch.n_seqs : 1;
+    const int64_t n_seqs       = !inp ? 1 : ragged ? 1 : ubatch.n_seqs;
     const int64_t head_k_dim   = hparams.ssm_d_state;
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
     const int64_t head_v_dim   = hparams.ssm_d_state;
-    const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
+    const int64_t n_seq_tokens = !inp ? ubatch.n_tokens : ragged ? ubatch.n_tokens : ubatch.n_seq_tokens;
 
     GGML_ASSERT(n_seqs != 0);
-    GGML_ASSERT(!inp || ubatch.equal_seqs());
+    GGML_ASSERT(!inp || ubatch.equal_seqs() || ragged);
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
@@ -1483,14 +1485,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * state = nullptr;
     if (inp) {
-        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs);
     } else {
         state = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, hparams.n_embd_s()*n_seqs), 0.0f);
     }
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, inp ? ubatch.n_seqs : n_seqs);
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (ragged) {
+        conv_output_proper = build_conv_out_ragged(inp, conv_output_proper);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -1739,6 +1744,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
     }
 
+    if (ubatch.is_ragged()) {
+        return build_conv_state_ragged(inp, conv_states_all, x, state_cols, channels, il);
+    }
+
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
     }
@@ -1837,8 +1846,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     // the conv history is per sequence, so the input carries the sequence axis too
     // without memory, the ubatch is one sequence
-    const int64_t n_seqs       = inp ? ubatch.n_seqs : 1;
-    const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
+    // ragged: the tokens of all the seqs are in one row, each seq has its own history in front of its tokens
+    const bool    ragged       = inp && ubatch.is_ragged();
+    const int64_t n_seqs       = !inp ? 1 : ragged ? 1 : ubatch.n_seqs;
+    const int64_t n_seq_tokens = !inp ? ubatch.n_tokens : ragged ? ubatch.n_tokens : ubatch.n_seq_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
     ggml_tensor * padded = build_conv_state_at(inp, inp ? inp->mctx->get_p_l(il) : nullptr,
@@ -1846,6 +1857,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il);
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
+
+    // outputs of the valid conv: a ragged row also has the outputs that cross two seqs, the gather below drops them
+    const int64_t n_out = ragged ? padded->ne[0] - hist : n_seq_tokens;
 
     ggml_tensor * conv_out;
     if (cparams.fused_conv_2d_dw) {
@@ -1856,16 +1870,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
 
         // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
-        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_out, hc_dim, n_seqs)));
     } else {
         // some backends have no dilated depthwise conv, so they keep the im2col + mul_mat form
         ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
         ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
         ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_out, hc_dim, n_seqs);
         ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
         y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_out, n_seqs);
+    }
+
+    if (ragged) {
+        conv_out = build_conv_out_ragged(inp, conv_out, hist);
     }
 
     conv_out = ggml_silu(ctx0, conv_out);

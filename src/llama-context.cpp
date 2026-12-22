@@ -397,7 +397,7 @@ llama_context::llama_context(
     // LLAMA_RAGGED=1: needs a unified KV cache, and LLAMA_RS_REPLAY if the context can roll back
     {
         const char * env = getenv("LLAMA_RAGGED");
-        const bool supported = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
+        const bool supported = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
         cparams.ragged = env && atoi(env) != 0 && supported && cparams.kv_unified &&
             (cparams.n_rs_seq == 0 || cparams.rs_replay) && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
     }

@@ -369,6 +369,11 @@ public:
     ggml_tensor * rag_conv_in   = nullptr; // I32 [n_tokens + n_conv*n_seqs], source column of each conv input column
     ggml_tensor * rag_conv_out  = nullptr; // I32 [n_tokens], conv output column of each token
     ggml_tensor * rag_conv_hist = nullptr; // I32 [n_hist*n_seqs], conv input columns that are the new history of each seq
+    // a second conv with another window width (the PLE n-gram conv of qwen4exp) has its own tables, rag_n_conv_p == 0 if none
+    int64_t       rag_n_conv_p    = 0;
+    ggml_tensor * rag_conv_in_p   = nullptr;
+    ggml_tensor * rag_conv_out_p  = nullptr;
+    ggml_tensor * rag_conv_hist_p = nullptr;
     ggml_tensor * rag_pend      = nullptr; // I32 [n_pend*n_seqs], tokens whose inputs are stored as pending (rs_replay)
 
     void set_input_rag(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);

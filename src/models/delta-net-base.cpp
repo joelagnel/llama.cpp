@@ -317,7 +317,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_ragged(
 
     GGML_ASSERT(conv_states_all->ne[0] == channels*n_hist);
     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_tokens && x->ne[2] == 1);
-    GGML_ASSERT(n_conv == inp->rag_n_conv);
+    // the first conv's tables, or the second conv's if it has another window width
+    const bool    second  = n_conv != inp->rag_n_conv;
+    ggml_tensor * rag_in  = second ? inp->rag_conv_in_p   : inp->rag_conv_in;
+    ggml_tensor * rag_his = second ? inp->rag_conv_hist_p : inp->rag_conv_hist;
+    GGML_ASSERT(second ? n_conv == inp->rag_n_conv_p : n_conv == inp->rag_n_conv);
 
     // the history of the seqs, channels first: [window | pending] with rs_replay, else the window is stored time first
     ggml_tensor * hist = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
@@ -331,14 +335,14 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_ragged(
 
     // [channels, n_tokens + n_conv*n_seqs]: per seq its window after the kept pending tokens, then its new tokens
     ggml_tensor * cols = ggml_concat(ctx0, hist, ggml_reshape_2d(ctx0, x, channels, n_tokens), 1);
-    cols = ggml_get_rows(ctx0, cols, inp->rag_conv_in);
+    cols = ggml_get_rows(ctx0, cols, rag_in);
 
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     conv_input = ggml_reshape_3d(ctx0, conv_input, conv_input->ne[0], channels, 1);
     cb(conv_input, "conv_input", il);
 
     // the new history of each seq: its window and its pending tokens if it keeps them, else its last n_conv columns
-    ggml_tensor * hist_new = ggml_get_rows(ctx0, cols, inp->rag_conv_hist);
+    ggml_tensor * hist_new = ggml_get_rows(ctx0, cols, rag_his);
     if (replay) {
         hist_new = ggml_reshape_2d(ctx0, hist_new, channels*n_hist, n_seqs);
     } else {
@@ -355,11 +359,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_ragged(
 
 ggml_tensor * llm_build_delta_net_base::build_conv_out_ragged(
         llm_graph_input_rs * inp,
-        ggml_tensor *        conv_out) {
+        ggml_tensor *        conv_out,
+        int64_t              n_conv) {
     const int64_t channels = conv_out->ne[0];
 
     conv_out = ggml_reshape_2d(ctx0, conv_out, channels, conv_out->ne[1]);
-    conv_out = ggml_get_rows(ctx0, conv_out, inp->rag_conv_out);
+    conv_out = ggml_get_rows(ctx0, conv_out, n_conv >= 0 && n_conv != inp->rag_n_conv ? inp->rag_conv_out_p : inp->rag_conv_out);
 
     return ggml_reshape_3d(ctx0, conv_out, channels, ubatch.n_tokens, 1);
 }
