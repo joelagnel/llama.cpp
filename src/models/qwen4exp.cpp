@@ -1402,9 +1402,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    // the gate multiplies the F32 attention output
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-    ggml_set_type(gate, GGML_TYPE_F32);
+    // with BF16 activations the gate is converted to F32, it multiplies the F32 attention output per head
+    if (gate->type != GGML_TYPE_F32) {
+        gate = ggml_cont_3d(ctx0, gate, n_embd_head, n_head, n_tokens);
+        ggml_set_type(gate, GGML_TYPE_F32);
+    }
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
