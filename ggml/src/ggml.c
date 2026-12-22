@@ -5617,7 +5617,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     result->src[2] = v;
     result->src[3] = mask;
     result->src[5] = kv_rows;
-    result->src[6] = kv_rows_cols;
+    result->src[8] = kv_rows_cols; // src[6], src[7] hold the indexed bias
 
     return result;
 }

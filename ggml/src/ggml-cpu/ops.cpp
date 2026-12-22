@@ -9071,7 +9071,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // length aware kv_rows: the slice of this q column
         int64_t i_slice_end = 0;
-        const int64_t i_slice = dst->src[6] ? ggml_fa_kv_rows_slice(dst->src[6], iq1, &i_slice_end) : iq3;
+        const int64_t i_slice = dst->src[8] ? ggml_fa_kv_rows_slice(dst->src[8], iq1, &i_slice_end) : iq3;
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + i_slice*kv_rows->nb[1]) : nullptr;
 
@@ -9282,7 +9282,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
         // length aware kv_rows: the slice of the first q column of this tile and the end of the slice
         int64_t i_slice_end = neq1;
-        const int64_t i_slice = dst->src[6] ? ggml_fa_kv_rows_slice(dst->src[6], iq1, &i_slice_end) : iq3;
+        const int64_t i_slice = dst->src[8] ? ggml_fa_kv_rows_slice(dst->src[8], iq1, &i_slice_end) : iq3;
 
         // padding rows are masked, read row 0 for them
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + i_slice*kv_rows->nb[1]) : nullptr;
