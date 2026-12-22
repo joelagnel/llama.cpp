@@ -350,10 +350,13 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 // row r reads the activations of its (token, slot) pair: q gets 8 bytes per 16 values (the block_nvfp4 packing), codes one UE4M3 scale per 16.
 template <typename src_t>
 static __global__ void quantize_nvfp4_rows(
-        const src_t * __restrict__ x, const int32_t * __restrict__ pair_of_row, uint8_t * __restrict__ q, uint8_t * __restrict__ codes,
+        const src_t * __restrict__ x, const int32_t * __restrict__ pair_of_row, const int * __restrict__ n_valid, uint8_t * __restrict__ q, uint8_t * __restrict__ codes,
         float * __restrict__ rscale, const int64_t ne00, const int64_t s11, const int64_t s12, const int64_t ne11, const int n_expert_used) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
     const int64_t r     = blockIdx.x;
+    if (r >= *n_valid) {
+        return;
+    }
     const int     pair  = pair_of_row[r];
     const int64_t token = pair / n_expert_used;
     const int64_t slot  = pair % n_expert_used;
@@ -399,22 +402,22 @@ static __global__ void quantize_nvfp4_rows(
         codes[r*n_sub + isb] = fp8_code;
     }
 #else
-    GGML_UNUSED_VARS(x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+    GGML_UNUSED_VARS(x, pair_of_row, n_valid, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
     NO_DEVICE_CODE; // Blackwell NVFP4 activations only.
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 
-void ggml_cuda_quantize_nvfp4_rows(const void * x, ggml_type type_x, const int32_t * pair_of_row, uint8_t * q, uint8_t * codes, float * rscale,
+void ggml_cuda_quantize_nvfp4_rows(const void * x, ggml_type type_x, const int32_t * pair_of_row, const int * n_valid, uint8_t * q, uint8_t * codes, float * rscale,
         int64_t ne00, int64_t s11, int64_t s12, int64_t ne11, int n_expert_used, int64_t n_rows, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 64 == 0);
     const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     const dim3 grid((unsigned) n_rows, 1, 1);
     switch (type_x) {
         case GGML_TYPE_F32:
-            quantize_nvfp4_rows<float><<<grid, block, 0, stream>>>((const float *) x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+            quantize_nvfp4_rows<float><<<grid, block, 0, stream>>>((const float *) x, pair_of_row, n_valid, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
             break;
         case GGML_TYPE_BF16:
-            quantize_nvfp4_rows<nv_bfloat16><<<grid, block, 0, stream>>>((const nv_bfloat16 *) x, pair_of_row, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
+            quantize_nvfp4_rows<nv_bfloat16><<<grid, block, 0, stream>>>((const nv_bfloat16 *) x, pair_of_row, n_valid, q, codes, rscale, ne00, s11, s12, ne11, n_expert_used);
             break;
         default:
             GGML_ABORT("unsupported src type");
