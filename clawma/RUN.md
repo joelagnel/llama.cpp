@@ -13,11 +13,11 @@ Everything comes from the public `unsloth/Qwen4-35B-A3B-GGUF` repository:
 
 ```
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir $M
-hf download unsloth/Qwen4-35B-A3B-GGUF "MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf" --local-dir $M
+hf download unsloth/Qwen4-35B-A3B-GGUF "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" --local-dir $M
 ```
 
 - Target: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (2 shards, 33.8 GiB). Pass the first shard to `-m`; the second is picked up from the same directory.
-- Draft (MTP head): `MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf` (1.7 GiB). Our measured runs used a Q4_K quantization of the MTP head (1.5 GiB) that is not published; the Q6_K file is the closest public one, so draft acceptance and speed can differ slightly from the numbers in `BASELINE.md`. `MTP/mtp-Qwen4-35B-A3B-BF16.gguf` plus `llama-quantize` makes any other quantization.
+- Draft (MTP head): `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` (1.5 GiB), the exact file used for every measurement (sha256 `7f8c0bb4...`).
 - NVFP4 GGUFs run but are less accurate than Q4_K_XL and Q4_K_M (mean KLD 0.083-0.101 vs 0.038-0.040 against Q8_0, see `BASELINE.md`), so the baseline uses Q4_K_XL.
 
 ## Build

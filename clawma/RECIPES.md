@@ -29,7 +29,7 @@ cmake --build build -j --target llama-server llama-bench llama-perplexity
 |---|---|---|
 | Target, accurate | `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (2 shards, 33.8 GiB) | `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*"` |
 | Target, fast prefill | `Qwen4-35B-A3B-NVFP4-nvidia.gguf` (41.3 GiB) | `nvidia/Qwen4-35B-A3B-NVFP4`, converted (below) |
-| Draft (MTP head) | `mtp-Qwen4-35B-A3B-Q4_K.gguf` (1.5 GiB) | quantized from `unsloth/Qwen4-35B-A3B-GGUF` `MTP/mtp-Qwen4-35B-A3B-BF16.gguf` with `llama-quantize ... Q4_K`; the public `MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf` also works |
+| Draft (MTP head) | `mtp-Qwen4-35B-A3B-Q4_K.gguf` (1.5 GiB) | `hf download unsloth/Qwen4-35B-A3B-GGUF "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"`, the exact file used for every measurement |
 | Draft vocabulary | `clawma/vocab-65536.json` | in this tree |
 
 Converting the NVIDIA NVFP4 checkpoint:

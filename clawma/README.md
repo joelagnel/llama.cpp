@@ -15,6 +15,7 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 
 | File | What it is |
 |---|---|
+| [CHECKPOINTS.md](CHECKPOINTS.md) | Every Qwen4-35B-A3B checkpoint considered: original weights, ModelOpt and other NVFP4 releases, GGUFs, local conversions, measured accuracy |
 | [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, and the comparison with upstream llama.cpp and HyperFlare |
 | [PATCHES.md](PATCHES.md) | Every patch in the release: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
 | [METHODOLOGY.md](METHODOLOGY.md) | How the tree tracks upstream, where optimizations come from (OOT PRs, FlashInfer and CUTLASS kernels), the loop and acceptance gates, upstreaming |
