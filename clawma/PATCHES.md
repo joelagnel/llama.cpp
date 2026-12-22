@@ -3,6 +3,7 @@
 ## Table of Contents
 
 - [Base](#base)
+- [Inventory](#inventory)
 - [Summary](#summary)
 - [1. Ragged ubatches for GDN hybrid models](#1-ragged-ubatches-for-gdn-hybrid-models)
 - [2. Graph arenas per topology](#2-graph-arenas-per-topology)
@@ -10,12 +11,35 @@
 - [4. NVTX ranges per graph node](#4-nvtx-ranges-per-graph-node)
 - [5. BF16 activations](#5-bf16-activations)
 - [Already in upstream master at the base](#already-in-upstream-master-at-the-base)
+- [Candidates (not applied)](#candidates-not-applied)
+  - [C1. Fused gate/up MMQ writes the quantized src1 of the down projection](#c1-fused-gateup-mmq-writes-the-quantized-src1-of-the-down-projection)
 - [Tried and not carried](#tried-and-not-carried)
 - [How the numbers were measured](#how-the-numbers-were-measured)
 
 ## Base
 
 ggml-org/llama.cpp master `06a0bf671` (2026-12-22). Every patch below is on top of it, in this order. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups plus the `clawma/` directory).
+
+## Inventory
+
+Every patch considered for the tree, whatever its status. Add a row whenever a patch is proposed, so nothing slips through.
+
+| Patch | Upstream PR | Status | Details |
+|---|---|---|---|
+| Ragged ubatches for GDN hybrid models | [#32337](https://github.com/ggml-org/llama.cpp/pull/32337) | Applied | [1](#1-ragged-ubatches-for-gdn-hybrid-models) |
+| Graph arenas per topology | [#31156](https://github.com/ggml-org/llama.cpp/pull/31156) | Applied | [2](#2-graph-arenas-per-topology) |
+| Reduced draft LM head | [#31031](https://github.com/ggml-org/llama.cpp/pull/31031) | Applied | [3](#3-reduced-draft-lm-head-trimmed-draft-vocabulary) |
+| NVTX ranges per graph node | none (Clawma) | Applied | [4](#4-nvtx-ranges-per-graph-node) |
+| BF16 activations | [#33975](https://github.com/ggml-org/llama.cpp/pull/33975) | Applied | [5](#5-bf16-activations) |
+| #32004, #32009, #33868, #30685, #31927, #32137, #33682, #33473, #34267, #33963, #33000, #33600, #33618, #34386 | see link | In upstream at the base | [list](#already-in-upstream-master-at-the-base) |
+| Fused gate/up MMQ writes the quantized src1 of the down projection | [#34719](https://github.com/ggml-org/llama.cpp/pull/34719) | Candidate, not applied | [C1](#c1-fused-gateup-mmq-writes-the-quantized-src1-of-the-down-projection) |
+| Prompt context checkpoints during prefill | [#34087](https://github.com/ggml-org/llama.cpp/pull/34087) | Candidate, not evaluated | +40% prefill claimed upstream; open |
+| Pinned host pool for prompt-cache saves | [#34886](https://github.com/ggml-org/llama.cpp/pull/34886) | Candidate, not measured | [DEADENDS.md](DEADENDS.md) |
+| Scheduler context sizing | [#31274](https://github.com/ggml-org/llama.cpp/pull/31274) | Candidate, not measured | [DEADENDS.md](DEADENDS.md) |
+| CUTLASS grouped GEMM for NVFP4 experts | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
+| Hyper-connection norm alias / fused `hc_post` + norm | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
+| Adaptive MTP draft length | upstream option | Dropped | [Tried and not carried](#tried-and-not-carried) |
+| Host top-k sampling fast path | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
 
 ## Summary
 
@@ -78,6 +102,19 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 Checked with `git log --grep` on `06a0bf671`, so not carried here: #32004, #32009, #33868, #30685, #31927, #32137, #33682, #33473, #34267, #33963, #33000, #33600, #33618, and #34386 (tiled `ssm_conv` state fusion, which we had also written independently).
 
+## Candidates (not applied)
+
+Patches proposed for the tree but not in it. Each stays here until it is applied (moved to the numbered sections) or dropped (moved to [Tried and not carried](#tried-and-not-carried)).
+
+### C1. Fused gate/up MMQ writes the quantized src1 of the down projection
+
+- PR: https://github.com/ggml-org/llama.cpp/pull/34719 (Aman Gupta), open. Four commits; depends on the convert scratch of #34122, which is in the base.
+- What it does: the fused gate/up/GLU MMQ kernel also writes the GLU output already quantized in the down projection's MMQ src1 layout (q8_1, or NVFP4 with the checkpoint's static input scale), so the down projection skips its quantize, and for `MUL_MAT_ID` also its gather. When the down projection is the only reader, the F32/BF16 GLU write is skipped too.
+- Upstream numbers: GB10, dense NVFP4 Qwen3.6-27B, pp2048 +5.3% (`-ub 512`) and +6.6% (`-ub 2048`). Qwen4-35B-A3B Q4_K_M (MoE) on the Spark only +0.9% / +0.5%, because a MoE down projection has a short K and its quantize is a small share.
+- Accuracy: q8_1 path bit-identical to master (Q4_K and Q8_0 MoE checked upstream). The NVFP4 W4A4 path changes numerics: activations use the static `input_scale` for every column instead of each column's amax.
+- Why not applied: about 900 lines across 15 core CUDA files (MMQ, fusion, quantize, graph-optimize scratch). It changes NVFP4 activation numerics, so Recipe A's accuracy would need re-measuring. The expected Qwen4 gain is within run-to-run noise. It cherry-picks onto `clawma-0.1` with one small conflict: `mmq_get_q8_1_ds_layout` gained a `cc` argument in #35103, so the moved copy and the two new call sites take `cc`. That port is on a local branch, `pr-34719-apply`; it has not been built or measured.
+- To evaluate: build from that branch; measure 8k cold prefill (Q4_K_XL and NVFP4 + BF16) against the current tip in interleaved rounds; run perplexity/KLD against the BF16 reference. Apply only if it beats noise.
+
 ## Tried and not carried
 
 Full list with numbers in [DEADENDS.md](DEADENDS.md). The main ones:
@@ -86,7 +123,6 @@ Full list with numbers in [DEADENDS.md](DEADENDS.md). The main ones:
 - Hyper-connection norm alias and making the fused `hc_post` + norm kernel fire: about 1 to 2%, within noise.
 - Adaptive draft length for MTP: lower at C=16 (218.1 -> 170.4 aggregate).
 - Host top-k sampling fast path: +2 to 5% under concurrency, but it did not remove the CPU pauses it targeted, so the analysis behind it was mostly wrong.
-- Pinned host pool for prompt-cache saves (#34886) and scheduler context sizing (#31274): not measured on the Spark yet.
 
 ## How the numbers were measured
 
