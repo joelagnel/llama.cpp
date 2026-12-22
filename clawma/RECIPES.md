@@ -36,8 +36,19 @@ Converting the NVIDIA NVFP4 checkpoint:
 
 ```
 hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir nvfp4-hf
-# remove the mtp.* entries from "quantized_layers" in the checkpoint's quantization metadata
-# (the converter rejects them), then:
+# the converter rejects mtp.* entries in "quantized_layers"; drop them (no-op if there are none)
+python - <<'PY'
+import json
+for f, key in (("nvfp4-hf/config.json", "quantization_config"), ("nvfp4-hf/hf_quant_config.json", "quantization")):
+    j = json.load(open(f))
+    q = j.get(key, {}).get("quantized_layers")
+    if isinstance(q, dict):
+        j[key]["quantized_layers"] = {k: v for k, v in q.items() if not k.startswith("mtp.")}
+    elif isinstance(q, list):
+        j[key]["quantized_layers"] = [k for k in q if not str(k).startswith("mtp.")]
+    json.dump(j, open(f, "w"), indent=2)
+PY
+pip install -r requirements/requirements-convert_hf_to_gguf.txt
 python convert_hf_to_gguf.py nvfp4-hf --outfile Qwen4-35B-A3B-NVFP4-nvidia.gguf --outtype auto --no-mtp
 ```
 
