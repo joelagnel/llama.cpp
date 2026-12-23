@@ -2035,6 +2035,38 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// qwen4exp hc_mix: MUL_MAT(W_up, lo) -> RESHAPE -> gated HC_PRE, so that the gate is never written
+static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (ggml_get_src_scale(mm, 0) || !ggml_node_has_n_uses(cgraph, i, 1)) {
+        return 0;
+    }
+
+    int j = i + 1;
+    int reshape_idx = -1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        if (cgraph->nodes[j]->op == GGML_OP_RESHAPE && cgraph->nodes[j]->src[0] == mm) {
+            reshape_idx = j;
+        }
+        ++j;
+    }
+    if (reshape_idx < 0 || j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE ||
+        ggml_node_get_use_count(cgraph, reshape_idx) != 1) {
+        return 0;
+    }
+
+    ggml_tensor * pre = cgraph->nodes[j];
+    if (pre->src[1] != cgraph->nodes[reshape_idx] || !(pre->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        !ggml_cuda_dsv4_hc_up_pre_supported(mm, pre) ||
+        ggml_cuda_tensors_overlap(mm->src[0], pre) || ggml_cuda_tensors_overlap(mm->src[1], pre) ||
+        ggml_cuda_tensors_overlap(pre->src[0], pre)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_up_pre(*cuda_ctx, mm, pre);
+    return j - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2057,6 +2089,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_hc_up_pre(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2666,6 +2704,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep lo alive until the gated HC_PRE that the fused hc_up matmul writes, so that its output cannot alias lo.
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE && cgraph->nodes[i]->src[1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i]->src[1]->src[0]->op == GGML_OP_MUL_MAT) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1]->src[0]->src[1], cgraph->nodes[i]);
+        }
+
         // Keep the inputs of the fused hc_post + RMS_NORM -> MUL alive until the MUL so that its outputs cannot alias them.
         if (i + 4 < cgraph->n_nodes && ggml_can_fuse_subgraph(cgraph, i,
                 { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 }) &&

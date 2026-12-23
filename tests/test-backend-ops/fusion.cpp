@@ -1719,6 +1719,51 @@ struct test_dsv4_hc_post_norm : public test_case {
     }
 };
 
+// qwen4exp hc_mix after the norm: gate = W_up @ lo in the stream type, then the gated HC_PRE of the normed streams
+struct test_dsv4_hc_up_pre : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_embd;
+    const int64_t   n_tokens;
+
+    test_dsv4_hc_up_pre(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 64, int64_t n_tokens = 7)
+        : wtype(wtype), n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_UP_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(wtype, n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        // the fused kernel multiplies BF16 activations, the matmul it replaces q8_1 ones
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc = 4;
+        constexpr int64_t n_lo = 256;
+
+        ggml_tensor * xn   = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, n_embd, n_hc, n_tokens);
+        ggml_tensor * lo   = ggml_silu(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_lo, n_tokens));
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, wtype, n_lo, n_hc * n_embd);
+
+        // as build_hc_mix: the matmul writes the type of the streams
+        const ggml_type prev = ggml_get_compute_type(ctx);
+        ggml_set_compute_type(ctx, GGML_TYPE_BF16);
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_set_compute_type(ctx, prev);
+
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f / (float) n_hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -4347,6 +4392,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (int64_t n_tokens : { 1, 7, 64 }) {
                 test_cases.emplace_back(new test_dsv4_hc_post_norm(type, n_embd, n_tokens));
             }
+        }
+    }
+    for (int64_t n_embd : { 32, 64, 2048 }) {
+        // 1 and 7 take the unfused path, 64 and up the fused kernel with whole and partial token tiles
+        for (int64_t n_tokens : { 1, 7, 64, 65, 130 }) {
+            test_cases.emplace_back(new test_dsv4_hc_up_pre(GGML_TYPE_Q8_0, n_embd, n_tokens));
         }
     }
 

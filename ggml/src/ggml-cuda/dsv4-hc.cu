@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "mma.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -358,6 +359,179 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+// qwen4exp hc_mix after the norm, with the gate never written: gate = W_up @ lo (W_up Q8_0, rows stream-major),
+// mixed = scale * sum_s xn[:, s] * sigmoid(gate[:, s]); lo, xn and mixed are BF16, the gate is rounded to BF16 as the matmul writes it.
+// A block takes HC_UP_E embedding columns of all streams (DSV4_HC*HC_UP_E rows of W_up) for HC_UP_TOK tokens. Each warp holds
+// all streams of 16 columns for a quarter of the tokens, so the stream sum stays in registers.
+static constexpr int HC_UP_E       = 32;
+static constexpr int HC_UP_TOK     = 64;
+static constexpr int HC_UP_PAD     = 4; // nv_bfloat162 of padding per shared row, against bank conflicts
+static constexpr int HC_UP_ROWS    = DSV4_HC*HC_UP_E;
+static constexpr int HC_UP_WARPS   = 8;
+static constexpr int HC_UP_THREADS = HC_UP_WARPS*WARP_SIZE;
+
+static __global__ void __launch_bounds__(HC_UP_THREADS, 1) dsv4_hc_up_pre_q8_0_bf16(
+        const block_q8_0 * __restrict__ w,  const nv_bfloat16 * __restrict__ lo, const nv_bfloat16 * __restrict__ xn,
+        nv_bfloat16 * __restrict__ dst, const int n_embd, const int n_k, const int n_tokens,
+        const int64_t sw1, const int64_t slo1, const int64_t sxn1, const int64_t sxn2, const int64_t sd1, const float scale) {
+#ifdef AMPERE_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<16, 8, nv_bfloat162> tile_A;
+    typedef tile< 8, 8, nv_bfloat162> tile_B;
+    typedef tile<16, 8, float>        tile_C;
+    constexpr int warp_tok = HC_UP_TOK/(HC_UP_WARPS/2);
+    constexpr int ntiles   = warp_tok/tile_B::I;
+    constexpr int stride   = QK8_0/2 + HC_UP_PAD;
+    constexpr int x_stride = HC_UP_E + 8; // bf16 per stream row of x_s
+
+    __shared__ __align__(16) nv_bfloat162 a_s[HC_UP_ROWS][stride];
+    __shared__ __align__(16) nv_bfloat162 b_s[HC_UP_TOK][stride];
+    __shared__ __align__(16) nv_bfloat16  x_s[HC_UP_TOK][DSV4_HC][x_stride];
+    __shared__ __align__(16) nv_bfloat16  y_s[HC_UP_TOK][x_stride];
+
+    ggml_cuda_pdl_lc();
+    // the mma tiles take threadIdx.x as the lane
+    const int warp = threadIdx.y;
+    const int tid  = warp*WARP_SIZE + threadIdx.x;
+    const int e0   = blockIdx.x*HC_UP_E;
+    const int t0   = blockIdx.y*HC_UP_TOK;
+
+    // warp w: embedding columns (w%2)*16 ... +15 of the block, tokens (w/2)*warp_tok ... of the block, all streams
+    const int e_w = (warp % 2)*16;
+    const int t_w = (warp / 2)*warp_tok;
+
+    tile_C c[DSV4_HC][ntiles];
+
+    ggml_cuda_pdl_sync();
+
+    // x_s: the streams of the block, one 64-byte row per token and stream
+    for (int i = tid; i < HC_UP_TOK*DSV4_HC; i += HC_UP_THREADS) {
+        const int t = i / DSV4_HC;
+        const int s = i % DSV4_HC;
+        if (t0 + t < n_tokens) {
+            const int4 * src = (const int4 *) (xn + e0 + s*sxn1 + (int64_t) (t0 + t)*sxn2);
+#pragma unroll
+            for (int j = 0; j < HC_UP_E*2/16; ++j) {
+                ((int4 *) x_s[t][s])[j] = src[j];
+            }
+        }
+    }
+
+    for (int kb = 0; kb < n_k/QK8_0; ++kb) {
+        {
+            // A: each thread dequantizes half a q8_0 block of one row
+            const int r = tid / 2;
+            const int h = tid % 2;
+            const block_q8_0 * b = w + ((int64_t) (r / HC_UP_E)*n_embd + e0 + r % HC_UP_E)*sw1 + kb;
+            const float d = __half2float(b->d);
+            const char2 * q = (const char2 *) b->qs + h*(QK8_0/4);
+#pragma unroll
+            for (int j = 0; j < QK8_0/4; ++j) {
+                const char2 v = q[j];
+                a_s[r][h*(QK8_0/4) + j] = __floats2bfloat162_rn(d*v.x, d*v.y);
+            }
+        }
+        {
+            // B: each thread copies 8 values of lo for one token
+            const int t = tid / 4;
+            const int p = tid % 4;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (t0 + t < n_tokens) {
+                v = *(const int4 *) (lo + (int64_t) (t0 + t)*slo1 + kb*QK8_0 + p*8);
+            }
+            *(int4 *) &b_s[t][p*4] = v;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < QK8_0/16; ++kk) {
+            tile_B b[ntiles];
+#pragma unroll
+            for (int n = 0; n < ntiles; ++n) {
+                load_generic(b[n], &b_s[t_w + n*tile_B::I][kk*tile_B::J], stride);
+            }
+#pragma unroll
+            for (int s = 0; s < DSV4_HC; ++s) {
+                tile_A a;
+                load_generic(a, &a_s[s*HC_UP_E + e_w][kk*tile_A::J], stride);
+#pragma unroll
+                for (int n = 0; n < ntiles; ++n) {
+                    mma(c[s][n], a, b[n]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // gated streams in the order of dsv4_hc_pre, which reads the BF16 gate of the matmul
+#pragma unroll
+    for (int n = 0; n < ntiles; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int e = e_w + tile_C::get_i(l);
+            const int t = t_w + n*tile_B::I + tile_C::get_j(l);
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < DSV4_HC; ++s) {
+                const float g = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(c[s][n].x[l]));
+                sum += ggml_cuda_cast<float>(x_s[t][s][e]) * (1.0f / (1.0f + expf(-g)));
+            }
+            y_s[t][e] = ggml_cuda_cast<nv_bfloat16>(scale*sum);
+        }
+    }
+    __syncthreads();
+
+    // one 64-byte row per token
+    for (int i = tid; i < HC_UP_TOK*(HC_UP_E*2/16); i += HC_UP_THREADS) {
+        const int t = i / (HC_UP_E*2/16);
+        const int j = i % (HC_UP_E*2/16);
+        if (t0 + t < n_tokens) {
+            ((int4 *) (dst + e0 + (int64_t) (t0 + t)*sd1))[j] = ((const int4 *) y_s[t])[j];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, lo, xn, dst, n_embd, n_k, n_tokens, sw1, slo1, sxn1, sxn2, sd1, scale);
+    NO_DEVICE_CODE;
+#endif // AMPERE_MMA_AVAILABLE
+}
+
+bool ggml_cuda_dsv4_hc_up_pre_supported(const ggml_tensor * mm, const ggml_tensor * pre) {
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * lo = mm->src[1];
+    const ggml_tensor * xn = pre->src[0];
+    // decode batches keep the matrix-vector kernels, which beat a 64-token tile there
+    return xn->ne[2] >= HC_UP_TOK && ggml_get_op_params_i32(pre, 1) != 0 && w->type == GGML_TYPE_Q8_0 && lo->type == GGML_TYPE_BF16 &&
+        mm->type == GGML_TYPE_BF16 && xn->type == GGML_TYPE_BF16 && pre->type == GGML_TYPE_BF16 &&
+        xn->ne[1] == DSV4_HC && xn->ne[0] % HC_UP_E == 0 && w->ne[1] == DSV4_HC*xn->ne[0] && lo->ne[0] == w->ne[0] &&
+        lo->ne[1] == xn->ne[2] && lo->ne[2] == 1 && lo->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        ggml_is_contiguous_rows(w) && lo->nb[0] == sizeof(nv_bfloat16) && xn->nb[0] == sizeof(nv_bfloat16) && pre->nb[0] == sizeof(nv_bfloat16) &&
+        // 16-byte loads and stores of lo, xn and the output rows
+        lo->nb[1] % 16 == 0 && (uintptr_t) lo->data % 16 == 0 && xn->nb[1] % 16 == 0 && xn->nb[2] % 16 == 0 && (uintptr_t) xn->data % 16 == 0 &&
+        pre->nb[1] % 16 == 0 && (uintptr_t) pre->data % 16 == 0 &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_AMPERE &&
+        GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+}
+
+void ggml_cuda_op_dsv4_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * lo = mm->src[1];
+    const ggml_tensor * xn = pre->src[0];
+
+    const int n_embd   = xn->ne[0];
+    const int n_tokens = xn->ne[2];
+
+    const dim3 block_dims(WARP_SIZE, HC_UP_THREADS/WARP_SIZE, 1);
+    const dim3 grid_dims(n_embd / HC_UP_E, (n_tokens + HC_UP_TOK - 1) / HC_UP_TOK, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(dsv4_hc_up_pre_q8_0_bf16, launch_params,
+            (const block_q8_0 *) w->data, (const nv_bfloat16 *) lo->data, (const nv_bfloat16 *) xn->data, (nv_bfloat16 *) pre->data,
+            n_embd, (int) w->ne[0], n_tokens,
+            (int64_t) (w->nb[1] / sizeof(block_q8_0)), (int64_t) (lo->nb[1] / sizeof(nv_bfloat16)),
+            (int64_t) (xn->nb[1] / sizeof(nv_bfloat16)), (int64_t) (xn->nb[2] / sizeof(nv_bfloat16)),
+            (int64_t) (pre->nb[1] / sizeof(nv_bfloat16)), ggml_get_op_params_f32(pre, 0));
 }
 
 template <typename T>
