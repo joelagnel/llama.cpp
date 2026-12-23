@@ -34,11 +34,11 @@ private:
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
-        std::condition_variable cv;        // the worker sleeps on this until a yield starts
-        std::exception_ptr      exception; // exception thrown while processing tasks, if any
-        bool stop     = false;
-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
-        bool yielding = false; // work() is still running on the start_loop() thread
+        std::condition_variable cv;        // the worker sleeps on this until a yield is active and a task is queued
+        std::exception_ptr      exception; // first exception thrown while processing tasks, if any
+        bool stop       = false;
+        bool yielding   = false; // work() is still running on the start_loop() thread
+        bool processing = false; // the worker is running a task callback, the end of a yield waits for it
     };
     worker_t worker;
 
