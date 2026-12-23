@@ -4666,6 +4666,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {8192, 2, 1, 1}, dim == 0 ? 4096 : 1, dim, 0));
     }
 
+    // a conv state followed by the transposed input, with whole and partial 32x32 tiles
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_concat(type, {3, 64, 1, 1}, 32, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 200, 2, 1}, 130, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 1024, 1, 1}, 4096, 0, 16));
+    }
+
     // contiguous with ne[3] > 65535 (CUDA grid y limit)
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 1, 70000}, 2, 2, 0));
 
