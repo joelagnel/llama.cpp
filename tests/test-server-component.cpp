@@ -10,12 +10,14 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <string>
@@ -1088,6 +1090,86 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+// tasks posted during yield_to_queue() run on the worker, tasks posted between two yields wait for the main loop or the
+// next yield, and declined (odd id) tasks run on the main loop in order
+static void test_server_queue_yield(testing & t) {
+    server_queue queue;
+
+    std::mutex         mtx;
+    std::vector<int>   handled;            // every task id, in the order the tasks were handled
+    std::vector<int>   declined_order;     // the odd ids, as the main loop handled them
+    std::atomic<bool>  in_yield   { false };
+    std::atomic<int>   n_outside  { 0 };   // tasks the worker handled while no yield was active
+    std::atomic<int>   n_on_worker{ 0 };
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (is_yielding) {
+            if (!in_yield) {
+                n_outside++;
+            }
+            if (task.id % 2 == 1) {
+                return false;
+            }
+            n_on_worker++;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        handled.push_back(task.id);
+        if (!is_yielding && task.id % 2 == 1) {
+            declined_order.push_back(task.id);
+        }
+        return true;
+    });
+
+    int next_id   = 0;
+    int n_updates = 0;
+    auto post = [&]() {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = next_id++;
+        queue.post(std::move(task));
+    };
+
+    queue.on_update_slots([&]() {
+        if (n_updates++ > 0) {
+            queue.terminate();
+            return;
+        }
+        for (int r = 0; r < 200; r++) {
+            in_yield = true;
+            queue.yield_to_queue([&]() {
+                if (r % 10 == 0) {
+                    // an even task the worker handles and an odd one it declines
+                    const int n0 = n_on_worker;
+                    post();
+                    post();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (n_on_worker == n0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+            in_yield = false;
+            if (r % 10 == 5) {
+                // posted between two yields: a worker still taking tasks would run it now
+                post();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    queue.start_loop();
+
+    std::vector<int> all(next_id);
+    for (int i = 0; i < next_id; i++) {
+        all[i] = i;
+    }
+    std::vector<int> sorted = handled;
+    std::sort(sorted.begin(), sorted.end());
+    t.assert_equal("no task handled by the worker outside a yield", 0, n_outside.load());
+    t.assert_true("every task handled exactly once", sorted == all);
+    t.assert_true("the worker handled tasks during the yields", n_on_worker > 0);
+    t.assert_true("the declined tasks in order", std::is_sorted(declined_order.begin(), declined_order.end()) && !declined_order.empty());
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1903,6 +1985,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
