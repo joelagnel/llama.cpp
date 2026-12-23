@@ -233,30 +233,74 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             state[j].x[i] = a.state[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)];
         }
     }
-    auto read_qk = [&](int64_t t, float4 & q, float4 & k) {
-        q = k = make_float4(0, 0, 0, 0);
+    // q and k of an input row of this thread, zero past the tokens
+    auto read_qk = [&](int64_t t, T (&q)[4], T (&k)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[i] = k[i] = ggml_cuda_cast<T>(0.f);
+        }
         if (t < n_tokens) {
             const int64_t off = qoff + t * a.sq2 + 4 * slane;
             if constexpr (std::is_same_v<T, float>) {
                 if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
-                    q = *reinterpret_cast<const float4 *>(a.q + off);
-                    k = *reinterpret_cast<const float4 *>(a.k + off);
+                    const float4 q4 = *reinterpret_cast<const float4 *>(a.q + off);
+                    const float4 k4 = *reinterpret_cast<const float4 *>(a.k + off);
+                    q[0] = q4.x, q[1] = q4.y, q[2] = q4.z, q[3] = q4.w;
+                    k[0] = k4.x, k[1] = k4.y, k[2] = k4.z, k[3] = k4.w;
                     return;
                 }
             }
-            q = make_float4(ggml_cuda_cast<float>(a.q[off]),     ggml_cuda_cast<float>(a.q[off + 1]),
-                            ggml_cuda_cast<float>(a.q[off + 2]), ggml_cuda_cast<float>(a.q[off + 3]));
-            k = make_float4(ggml_cuda_cast<float>(a.k[off]),     ggml_cuda_cast<float>(a.k[off + 1]),
-                            ggml_cuda_cast<float>(a.k[off + 2]), ggml_cuda_cast<float>(a.k[off + 3]));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                q[i] = a.q[off + i];
+                k[i] = a.k[off + i];
+            }
         }
     };
-    // Carry the first eight input rows across chunks to hide global-load latency.
-    constexpr int  QK_ROWS  = warps * input_rows;
-    constexpr bool PREFETCH = C == 16 && V == 32;
-    float4 next_q;
-    float4 next_k;
+    // Carry inputs of the next chunk in registers to hide global-load latency, unconverted so that the loads do not
+    // stall: the first eight q/k rows with V32; all of them, the gates and v with V48.
+    constexpr int  QK_ROWS      = warps * input_rows;
+    constexpr bool PREFETCH     = C == 16 && (V == 32 || V == 48);
+    constexpr bool PREFETCH_ALL = C == 16 && V == 48 && C <= warp_size;
+    constexpr int  QK_STEPS     = PREFETCH_ALL ? C / QK_ROWS : 1;
+    constexpr int  V_TILES      = ((C / 16) * (V / N) + warps - 1) / warps;
+    T              next_q[QK_STEPS][4];
+    T              next_k[QK_STEPS][4];
+    T              next_v[V_TILES][acc::ne];
+    float          next_g    = 0.f;
+    float          next_beta = 0.f;
+    auto           prefetch_qk = [&](int64_t t1) {
+#pragma unroll
+        for (int j = 0; j < QK_STEPS; ++j) {
+            read_qk(t1 + warp * input_rows + sub + QK_ROWS * j, next_q[j], next_k[j]);
+        }
+        if (PREFETCH_ALL && warp == 0) {
+            const bool in = lane < C && t1 + lane < n_tokens;
+            next_g        = in ? a.g[goff + (t1 + lane) * a.sb2] : 0.f;
+            next_beta     = in ? a.beta[goff + (t1 + lane) * a.sb2] : 0.f;
+        }
+    };
+    // v of the projection tiles of this warp
+    auto prefetch_v = [&](int64_t t1) {
+#pragma unroll
+        for (int p = 0; p < V_TILES; ++p) {
+            const int ti = warp + p * warps;
+            if (ti < (C / 16) * cols) {
+                const int r = (ti / cols) * 16;
+                const int c = (ti % cols) * N;
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    const int64_t t = t1 + r + acc::get_i(i);
+                    next_v[p][i] = t < n_tokens ? a.v[voff + t * a.sv2 + c + acc::get_j(i)] : ggml_cuda_cast<T>(0.f);
+                }
+            }
+        }
+    };
     if constexpr (PREFETCH) {
-        read_qk(warp * input_rows + sub, next_q, next_k);
+        prefetch_qk(0);
+    }
+    if constexpr (PREFETCH_ALL) {
+        prefetch_v(0);
     }
     for (int64_t t0 = 0; t0 < n_tokens; t0 += C) {
         const int valid = min((int64_t) C, n_tokens - t0);
@@ -264,26 +308,36 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         for (int j = 0; j < C / QK_ROWS; ++j) {
             const int t = warp * input_rows + sub + QK_ROWS * j;
             const int d = 4 * slane;
-            float4 q;
-            float4 k;
-            if (PREFETCH && j == 0) {
-                q = next_q;
-                k = next_k;
+            T q[4];
+            T k[4];
+            if (PREFETCH && j < QK_STEPS) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    q[i] = next_q[j][i];
+                    k[i] = next_k[j][i];
+                }
             } else {
                 read_qk(t0 + t, q, k);
             }
-            s.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
-            s.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
-            s.k.store2(t, d, make_float2(k.x, k.y));
-            s.k.store2(t, d + 2, make_float2(k.z, k.w));
+            float qf[4];
+            float kf[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qf[i] = ggml_cuda_cast<float>(q[i]);
+                kf[i] = ggml_cuda_cast<float>(k[i]);
+            }
+            s.q.store2(t, d, make_float2(qf[0] * a.scale, qf[1] * a.scale));
+            s.q.store2(t, d + 2, make_float2(qf[2] * a.scale, qf[3] * a.scale));
+            s.k.store2(t, d, make_float2(kf[0], kf[1]));
+            s.k.store2(t, d + 2, make_float2(kf[2], kf[3]));
         }
         // Load gates in parallel before the FP32 prefix scan.
         if (warp == 0) {
             float carry = 0.f;
             for (int base = 0; base < C; base += warp_size) {
                 const int   t    = base + lane;
-                float       g    = t < valid ? a.g[goff + (t0 + t) * a.sb2] : 0.f;
-                const float beta = t < valid ? a.beta[goff + (t0 + t) * a.sb2] : 0.f;
+                float       g    = PREFETCH_ALL ? next_g : (t < valid ? a.g[goff + (t0 + t) * a.sb2] : 0.f);
+                const float beta = PREFETCH_ALL ? next_beta : (t < valid ? a.beta[goff + (t0 + t) * a.sb2] : 0.f);
 #pragma unroll
                 for (int offset = 1; offset < warp_size; offset *= 2) {
                     const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
@@ -309,7 +363,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         __syncthreads();
         if constexpr (PREFETCH) {
             if (t0 + C < n_tokens) {
-                read_qk(t0 + C + warp * input_rows + sub, next_q, next_k);
+                prefetch_qk(t0 + C);
             }
         }
         // V32 overlaps Gram work with one output tile per projection warp.
@@ -334,7 +388,8 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                     const int t = r + acc::get_i(i);
                     const int v = c + acc::get_j(i);
                     const float decay = expf(s.prefix[t]);
-                    const float vv    = t < valid ? ggml_cuda_cast<float>(a.v[voff + (t0 + t) * a.sv2 + v]) : 0.f;
+                    const float vv    = PREFETCH_ALL ? ggml_cuda_cast<float>(next_v[ti / warps][i]) :
+                                        t < valid ? ggml_cuda_cast<float>(a.v[voff + (t0 + t) * a.sv2 + v]) : 0.f;
                     s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
                     base_output[ti / warps].x[i] = decay * qs.x[i];
                 }
@@ -396,6 +451,11 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             project();
         }
         __syncthreads();
+        if constexpr (PREFETCH_ALL) {
+            if (t0 + C < n_tokens) {
+                prefetch_v(t0 + C);
+            }
+        }
         // solved = inverse * delta
         for (int ti = warp; ti < (C / 16) * cols; ti += warps) {
             const int r = (ti / cols) * 16;
