@@ -543,7 +543,9 @@ struct test_mul_mat_block_scales : public test_case {
 // the MUL_MAT_ID of a down projection (one src1 row per expert slot) with the values of test_mul_mat_block_scales,
 // and n_used distinct experts per token drawn from all n_mats, so that the experts get different numbers of rows.
 // reduce: followed by the weighted sum of the expert outputs of a token, as llm_graph_context::build_moe_ffn builds it,
-// 1: experts * weights, 2: (experts * expert_scale) * weights
+// 1: experts * weights, 2: (experts * expert_scale) * weights.
+// weights false: the expert weights in a compute buffer, as when the scheduler copies host weights to the GPU for a large
+// batch; cases of the same shape with other seeds then get other weights at the same address
 struct test_mul_mat_id_block_scales : public test_case {
     const ggml_type type_a;
     const int n_mats;
@@ -552,6 +554,8 @@ struct test_mul_mat_id_block_scales : public test_case {
     const int64_t n;
     const int64_t k;
     const int reduce;
+    const bool weights;
+    const uint32_t seed;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -559,7 +563,7 @@ struct test_mul_mat_id_block_scales : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, reduce);
+        return VARS_TO_STR9(type_a, n_mats, n_used, m, n, k, reduce, weights, seed);
     }
 
     bool run_whole_graph() override { return reduce != 0; }
@@ -570,17 +574,17 @@ struct test_mul_mat_id_block_scales : public test_case {
     }
 
     test_mul_mat_id_block_scales(ggml_type type_a = GGML_TYPE_Q8_0, int n_mats = 16, int n_used = 4, int64_t m = 256, int64_t n = 256, int64_t k = 512,
-            int reduce = 0)
-        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), reduce(reduce) {}
+            int reduce = 0, bool weights = true, uint32_t seed = 1234)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), reduce(reduce), weights(weights), seed(seed) {}
 
-    bool use_weight_context() override { return true; }
+    bool use_weight_context() override { return weights; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         return build_graph(ctx, ctx);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        ggml_tensor * as  = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx_weights ? ctx_weights : ctx, type_a, k, m, n_mats);
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
         ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, k, n_used, n);
         ggml_set_name(as, "as");
@@ -613,7 +617,7 @@ struct test_mul_mat_id_block_scales : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::default_random_engine rng(1234);
+        std::default_random_engine rng(seed);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type != GGML_TYPE_I32) {
                 init_tensor_block_scales(t, rng);
@@ -1384,6 +1388,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int reduce : { 1, 2 }) {
             test_cases.emplace_back(new test_mul_mat_id_block_scales(type_a, 32, 8, 2048, 300, 512, reduce));
         }
+    }
+    for (uint32_t seed : { 1, 2, 3 }) {
+        test_cases.emplace_back(new test_mul_mat_id_block_scales(GGML_TYPE_Q8_0, 16, 4, 512, 256, 2048, 0, false, seed));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 256, {1, 1}, {1, 1}));
