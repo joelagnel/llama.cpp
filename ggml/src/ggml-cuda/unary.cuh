@@ -91,7 +91,9 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+// cont_node: null, or a CONT of a BF16 tensor to F32 that unary_node reads, F32 mul operands; the kernel reads its source
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                            const ggml_tensor * cont_node = nullptr);
 
 // ADD(res, MUL(x, SIGMOID(g))) with one F32 g per row of x and x, res, dst of one type (F32 or BF16), all contiguous
 void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * sigmoid, const ggml_tensor * mul, ggml_tensor * add);

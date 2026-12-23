@@ -716,6 +716,58 @@ struct test_sigmoid_mul_add : public test_case {
     }
 };
 
+// GGML_OP_CONT + GGML_OP_UNARY(SIGMOID) + GGML_OP_MUL: the output gate of the qwen4exp attention layers. With BF16 activations
+// the gate is a strided BF16 view of the Q projection, converted to F32 to multiply the F32 attention output per head.
+struct test_cont_unary_mul : public test_case {
+    const ggml_unary_op op;
+    const std::array<int64_t, 4> ne; // head dim, heads, tokens, seqs
+    const std::string tail;          // extra consumer, see build_graph()
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONT_" + std::string(ggml_unary_op_name(op)) + "_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, tail);
+    }
+
+    test_cont_unary_mul(ggml_unary_op op = GGML_UNARY_OP_SIGMOID, std::array<int64_t, 4> ne = {256, 4, 7, 1}, std::string tail = "")
+        : op(op), ne(ne), tail(std::move(tail)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // each head row of the Q projection is the query, then the gate
+        ggml_tensor * q_full = ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, 2*ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_name(q_full, "q_full");
+        ggml_tensor * gate = ggml_view_4d(ctx, q_full, ne[0], ne[1], ne[2], ne[3], q_full->nb[1], q_full->nb[2], q_full->nb[3],
+                ggml_row_size(GGML_TYPE_BF16, ne[0]));
+        ggml_set_name(gate, "gate");
+        gate = ggml_cont_4d(ctx, gate, ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_type(gate, GGML_TYPE_F32);
+        ggml_set_name(gate, "gate_f32");
+
+        ggml_tensor * attn = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(attn, "attn");
+
+        ggml_tensor * u = ggml_unary(ctx, gate, op);
+        ggml_set_name(u, "unary");
+        ggml_tensor * out = ggml_mul(ctx, attn, u);
+
+        if (tail == "reuse_cont") {
+            // a second read of the converted gate must block the fusion
+            ggml_set_name(out, "gated");
+            out = ggml_add(ctx, out, gate);
+        } else if (!tail.empty()) {
+            GGML_ABORT("unknown tail %s", tail.c_str());
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -4723,6 +4775,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_sigmoid_mul_add(type, GGML_TYPE_F32, {2048, 9, 1, 1}, false, "reuse_sig"));
     }
     test_cases.emplace_back(new test_sigmoid_mul_add(GGML_TYPE_BF16, GGML_TYPE_BF16, {2048, 9, 1, 1}));
+
+    // the BF16 attention output gate converted to F32
+    for (ggml_unary_op op : {GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SILU}) {
+        test_cases.emplace_back(new test_cont_unary_mul(op, {256, 4, 7, 1}));
+        test_cases.emplace_back(new test_cont_unary_mul(op, {130, 3, 5, 2}));
+    }
+    // must not fuse
+    test_cases.emplace_back(new test_cont_unary_mul(GGML_UNARY_OP_SIGMOID, {256, 4, 7, 1}, "reuse_cont"));
 
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));

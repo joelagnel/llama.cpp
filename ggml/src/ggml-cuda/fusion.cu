@@ -2322,6 +2322,46 @@ static int ggml_cuda_try_fuse_sigmoid_mul_add(ggml_backend_cuda_context * cuda_c
     return 2;
 }
 
+// CONT of a BF16 tensor to F32 -> UNARY(SILU|SIGMOID|SOFTPLUS) -> MUL by an F32 tensor: the output gate of the qwen4exp
+// attention layers (build_layer_attn), a strided view of the Q projection. The kernel reads the BF16 rows in place of the copy.
+static int ggml_cuda_try_fuse_cont_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL })) {
+        return 0;
+    }
+
+    const ggml_tensor * cont  = cgraph->nodes[i];
+    ggml_tensor *       unary = cgraph->nodes[i + 1];
+    ggml_tensor *       mul   = cgraph->nodes[i + 2];
+    const ggml_tensor * x     = cont->src[0];
+    const ggml_tensor * other = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+
+    const ggml_unary_op uop = ggml_get_unary_op(unary);
+    if ((uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) || other == unary) {
+        return 0;
+    }
+
+    if (x->type != GGML_TYPE_BF16 || cont->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        other->type != GGML_TYPE_F32) {
+        return 0;
+    }
+
+    // the kernel reads rows of a uniform stride, see ggml_cuda_op_unary_mul
+    if (!ggml_are_same_shape(x, cont) || !ggml_are_same_shape(other, mul) ||
+        !ggml_is_contiguous_1(x) || x->nb[0] != ggml_type_size(x->type) ||
+        !ggml_is_contiguous_1(other) || other->nb[0] != ggml_type_size(other->type)) {
+        return 0;
+    }
+
+    // the output may be the other operand in place when the two have one layout
+    const int outs[1] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 1, ggml_is_contiguous(other) ? other : nullptr)) {
+        return 0;
+    }
+
+    ggml_cuda_op_unary_mul(*cuda_ctx, unary, mul, cont);
+    return 2;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2909,6 +2949,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_UNARY) {
         if (int n = ggml_cuda_try_fuse_sigmoid_mul_add(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_CONT) {
+        if (int n = ggml_cuda_try_fuse_cont_unary_mul(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
