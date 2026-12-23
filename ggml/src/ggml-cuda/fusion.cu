@@ -2189,6 +2189,94 @@ static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, gg
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// the gated output norm of the qwen4exp GDN layers (build_norm_gated): SIGMOID(z), F32 RMS_NORM(x) -> MUL(w), and the MUL of
+// the two, which writes the type of z. With BF16 activations the gated MUL reads the sigmoid as src0, so the sigmoid comes
+// first, otherwise the norm does. Views in between are skipped, they compute nothing.
+struct ggml_cuda_rms_norm_gate_match {
+    const ggml_tensor * sigmoid = nullptr;
+    const ggml_tensor * norm    = nullptr;
+    const ggml_tensor * mul     = nullptr;
+    ggml_tensor *       gated   = nullptr;
+    int                 last    = 0;  // node index of gated
+};
+
+static bool ggml_cuda_match_rms_norm_gate(const ggml_cgraph * cgraph, int i, ggml_cuda_rms_norm_gate_match & match) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (op != GGML_OP_UNARY && op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+
+    int idxs[4];
+    int n = 0;
+    for (int j = i; j < cgraph->n_nodes && n < 4; ++j) {
+        if (j == i || !ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idxs[n++] = j;
+        }
+    }
+    if (n < 4) {
+        return false;
+    }
+
+    const bool    gate_first = op == GGML_OP_UNARY;
+    const ggml_op ops[4]     = {
+        gate_first ? GGML_OP_UNARY : GGML_OP_RMS_NORM, gate_first ? GGML_OP_RMS_NORM : GGML_OP_MUL,
+        gate_first ? GGML_OP_MUL : GGML_OP_UNARY, GGML_OP_MUL,
+    };
+    const int outs[1] = { idxs[3] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * sigmoid = cgraph->nodes[gate_first ? idxs[0] : idxs[2]];
+    const ggml_tensor * norm    = cgraph->nodes[gate_first ? idxs[1] : idxs[0]];
+    const ggml_tensor * mul     = cgraph->nodes[gate_first ? idxs[2] : idxs[1]];
+    ggml_tensor *       gated   = cgraph->nodes[idxs[3]];
+    const ggml_tensor * w       = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || (mul->src[0] != norm && mul->src[1] != norm) ||
+        !((gated->src[0] == sigmoid && gated->src[1] == mul) || (gated->src[0] == mul && gated->src[1] == sigmoid))) {
+        return false;
+    }
+
+    // an F32 norm and weight, a gate of the type of the output
+    if (norm->src[0]->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        (sigmoid->type != GGML_TYPE_F32 && sigmoid->type != GGML_TYPE_BF16) ||
+        sigmoid->src[0]->type != sigmoid->type || gated->type != sigmoid->type) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(norm, mul) || !ggml_are_same_shape(norm, sigmoid) || !ggml_are_same_shape(norm, gated) ||
+        !ggml_can_repeat(w, norm) || !ggml_is_contiguous_rows(norm->src[0]) || !ggml_is_contiguous_rows(w)) {
+        return false;
+    }
+
+    match = { sigmoid, norm, mul, gated, idxs[3] };
+    return true;
+}
+
+static int ggml_cuda_try_fuse_rms_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_rms_norm_gate_match match;
+    if (!ggml_cuda_match_rms_norm_gate(cgraph, i, match)) {
+        return 0;
+    }
+
+    const int outs[1] = { match.last };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.last - i + 1, outs, 1) ||
+        !ggml_cuda_op_rms_norm_gate_fused(*cuda_ctx, match.norm, match.mul, match.sigmoid, match.gated)) {
+        return 0;
+    }
+    return match.last - i;
+}
+
+// keep what the fused gated norm reads alive until its output, so that the output cannot alias it
+static void ggml_cuda_rms_norm_gate_alloc_deps(ggml_cgraph * cgraph, int i, ggml_backend_graph_optimize_params * params) {
+    ggml_cuda_rms_norm_gate_match match;
+    if (ggml_cuda_match_rms_norm_gate(cgraph, i, match)) {
+        params->add_alloc_dep(params->user_data, match.norm->src[0], match.gated);
+        params->add_alloc_dep(params->user_data, match.sigmoid->src[0], match.gated);
+    }
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2210,6 +2298,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY || node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_rms_norm_gate(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2834,6 +2928,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        ggml_cuda_rms_norm_gate_alloc_deps(cgraph, i, params);
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

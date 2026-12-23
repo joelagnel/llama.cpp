@@ -576,6 +576,86 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_UNARY(SIGMOID) + GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_MUL: the gated output norm of the qwen4exp GDN layers,
+// rms_norm(x)*w*sigmoid(z) with z a strided view of the qkvz projection. With BF16 activations x is the F32 delta net
+// output and the gate has the type of z, so the gated MUL writes BF16.
+struct test_rms_norm_gate : public test_case {
+    const ggml_type type_z;
+    const std::array<int64_t, 4> ne; // x: ncols, heads, tokens, seqs
+    const bool norm_first;           // the gated MUL reads the norm as src0, so the norm is built before the sigmoid
+    const std::string tail;          // extra consumer, see build_graph()
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_z, ne, norm_first, tail);
+    }
+
+    test_rms_norm_gate(ggml_type type_z = GGML_TYPE_BF16,
+            std::array<int64_t, 4> ne = {128, 4, 7, 1},
+            bool norm_first = false,
+            std::string tail = "")
+        : type_z(type_z), ne(ne), norm_first(norm_first), tail(std::move(tail)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // x is a view of the delta net output, which keeps the state behind the attention output
+        ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]*ne[1]*ne[2]*ne[3] + 64);
+        ggml_set_name(x_base, "x_base");
+        ggml_tensor * x = ggml_view_4d(ctx, x_base, ne[0], ne[1], ne[2], ne[3],
+                ne[0]*sizeof(float), ne[0]*ne[1]*sizeof(float), ne[0]*ne[1]*ne[2]*sizeof(float), 0);
+        ggml_set_name(x, "x");
+
+        // z: the last part of each token row of the qkvz projection
+        const int64_t n_row = 3*ne[0]*ne[1];
+        ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, type_z, n_row, ne[2]*ne[3]);
+        ggml_set_name(qkvz, "qkvz");
+        ggml_tensor * z = ggml_view_4d(ctx, qkvz, ne[0], ne[1], ne[2], ne[3],
+                ggml_row_size(type_z, ne[0]), qkvz->nb[1], qkvz->nb[1]*ne[2], ggml_row_size(type_z, 2*ne[0]*ne[1]));
+        ggml_set_name(z, "z");
+
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_set_name(normed, "normed");
+        ggml_tensor * gate = ggml_sigmoid(ctx, z);
+        ggml_set_name(gate, "gate");
+
+        ggml_tensor * out = norm_first ? ggml_mul(ctx, normed, gate) : ggml_mul(ctx, gate, normed);
+
+        if (tail == "reuse_gate") {
+            // a second read of the sigmoid must block the fusion
+            ggml_set_name(out, "gated");
+            out = ggml_mul(ctx, out, gate);
+        } else if (tail == "reuse_norm") {
+            // a second read of the norm must block the fusion
+            ggml_set_name(out, "gated");
+            out = ggml_add(ctx, out, norm_first ? normed : ggml_cast(ctx, normed, out->type));
+        } else if (!tail.empty()) {
+            GGML_ABORT("unknown tail %s", tail.c_str());
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -4.f, 4.f);
+        }
+    }
+
+    double max_nmse_err() override {
+        // the fused kernel rounds as the unfused ops do, a BF16 output still differs from the CPU where the norm scales differ
+        return type_z == GGML_TYPE_BF16 ? 1e-6 : 1e-7;
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -4556,6 +4636,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, {n, 1, 1, 1}, 1e-6f, false, multi_add, false, false, 0, GGML_TYPE_F32));
         }
     }
+
+    // the gated output norm of the qwen4exp GDN layers, the widths cover the vec path with 1 and 4 values per thread
+    for (ggml_type type_z : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{{128, 4, 7, 1}, {128, 32, 9, 1}, {256, 2, 5, 3}, {8192, 1, 3, 1}}) {
+            test_cases.emplace_back(new test_rms_norm_gate(type_z, ne));
+        }
+        // rows that do not take the vec path are not fused
+        test_cases.emplace_back(new test_rms_norm_gate(type_z, {126, 3, 5, 1}));
+        // must not fuse
+        test_cases.emplace_back(new test_rms_norm_gate(type_z, {128, 4, 7, 1}, false, "reuse_gate"));
+        test_cases.emplace_back(new test_rms_norm_gate(type_z, {128, 4, 7, 1}, false, "reuse_norm"));
+    }
+    // F32 activations build the norm first
+    test_cases.emplace_back(new test_rms_norm_gate(GGML_TYPE_F32, {128, 4, 7, 1}, true));
 
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));

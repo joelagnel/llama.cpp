@@ -154,10 +154,25 @@ struct rms_norm_hc_post {
     float     gate_scale_out      = 1.0f;
 };
 
+// the sigmoid gate after the norm (qwen4exp GDN output norm): the gated MUL writes norm*sigmoid(z) with the type of z
+// to dst in place of the norm; strides in elements
+template <typename T_gate>
+struct rms_norm_gate {
+    const T_gate * z                  = nullptr;
+    int64_t        z_stride_row       = 0;
+    int64_t        z_stride_channel   = 0;
+    int64_t        z_stride_sample    = 0;
+    T_gate       * dst                = nullptr;
+    int64_t        dst_stride_row     = 0;
+    int64_t        dst_stride_channel = 0;
+    int64_t        dst_stride_sample  = 0;
+};
+
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
 // do_hc_post: x is the input of an identity DSV4_HC_POST, see rms_norm_hc_post
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_hc_post = false>
+// T_gate float or nv_bfloat16: the norm is gated by sigmoid(z), see rms_norm_gate
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_hc_post = false, typename T_gate = void>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -185,9 +200,12 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
                                     const rms_norm_convert_dst<T_convert> convert = {},
-                                    const rms_norm_hc_post<T> hc_post = {}) {
+                                    const rms_norm_hc_post<T> hc_post = {},
+                                    const rms_norm_gate<T_gate> gate = {}) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
+    constexpr bool do_gate    = !std::is_void_v<T_gate>;
     static_assert(!do_hc_post || (do_vec && do_multiply && !do_add), "the fused hc_post needs the vec path and a multiply");
+    static_assert(!do_gate || (do_vec && do_multiply && !do_add && !do_convert && !do_hc_post), "the fused gate needs the vec path and a multiply only");
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -242,6 +260,13 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                     p = hc_post.gate_scale_out * (1.0f / (1.0f + expf(-(hc_post.gate_scale_in * p))));
                 }
 
+                [[maybe_unused]] const T_gate * zc     = nullptr;
+                [[maybe_unused]] T_gate *       gatedc = nullptr;
+                if constexpr (do_gate) {
+                    zc     = gate.z   + sample*gate.z_stride_sample   + channel*gate.z_stride_channel   + row*gate.z_stride_row;
+                    gatedc = gate.dst + sample*gate.dst_stride_sample + channel*gate.dst_stride_channel + row*gate.dst_stride_row;
+                }
+
 #pragma unroll
                 for (int k = 0; k < vpt; k++) {
                     const int i = tid + k*block_size;
@@ -286,7 +311,18 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             r.z *= scale_out;
                             r.w *= scale_out;
                         }
-                        rms_norm_store4(dstc, i, r);
+                        if constexpr (do_gate) {
+                            // the unfused ops round the norm to T and the sigmoid to T_gate, op_sigmoid of the unary ops
+                            const float4 z = rms_norm_load4(zc, i);
+                            const auto   g = [](const float v) {
+                                return ggml_cuda_cast<float>(ggml_cuda_cast<T_gate>(1.0f / (1.0f + expf(-v))));
+                            };
+                            r = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x)) * g(z.x), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y)) * g(z.y),
+                                            ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z)) * g(z.z), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w)) * g(z.w));
+                            rms_norm_store4(gatedc, i, r);
+                        } else {
+                            rms_norm_store4(dstc, i, r);
+                        }
                         if constexpr (do_convert) {
                             xs[k] = r;
                         }
@@ -603,16 +639,16 @@ static void group_norm_f32_cuda(
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert, do_hc_post>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert, do_hc_post, T_gate>, launch_params, \
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
             add, add_stride_row, add_stride_channel, add_stride_sample, \
-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert, hc_post); \
+            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert, hc_post, gate); \
     } while (0)
 
-// returns false (and launches nothing) only with T_convert or do_hc_post when the row does not take the vec path
-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, bool do_hc_post = false, typename T>
+// returns false (and launches nothing) only with T_convert, do_hc_post or T_gate when the row does not take the vec path
+template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, bool do_hc_post = false, typename T_gate = void, typename T>
 static bool rms_norm_f32_dispatch(
         const dim3     blocks_num,
         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
@@ -622,7 +658,7 @@ static bool rms_norm_f32_dispatch(
         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
         cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {},
-        const rms_norm_hc_post<T> hc_post = {}) {
+        const rms_norm_hc_post<T> hc_post = {}, const rms_norm_gate<T_gate> gate = {}) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -643,7 +679,7 @@ static bool rms_norm_f32_dispatch(
     }
 
     const int n4 = ncols / 4;
-    if constexpr (!std::is_void_v<T_convert> || do_hc_post) {
+    if constexpr (!std::is_void_v<T_convert> || do_hc_post || !std::is_void_v<T_gate>) {
         if (!vec || (!std::is_void_v<T_convert> && ncols % QK8_1 != 0) || n4 > 4096) {
             return false;
         }
@@ -1162,6 +1198,61 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm_fused(ggml_backend_cuda_context & ctx, g
             return dsv4_hc_post_rms_norm_cuda<float>(ctx, hc_post, gate_scale_out, rms_norm, mul_tensor);
         case GGML_TYPE_BF16:
             return dsv4_hc_post_rms_norm_cuda<nv_bfloat16>(ctx, hc_post, gate_scale_out, rms_norm, mul_tensor);
+        default:
+            return false;
+    }
+}
+
+template <typename T_gate>
+static bool rms_norm_gate_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * mul_tensor,
+        const ggml_tensor * sigmoid, ggml_tensor * gated) {
+    const ggml_tensor * x       = rms_norm->src[0];
+    const ggml_tensor * mul_src = mul_tensor->src[0] == rms_norm ? mul_tensor->src[1] : mul_tensor->src[0];
+    const ggml_tensor * z       = sigmoid->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    // the vec path loads and stores 4 values at a time
+    const int64_t ts = sizeof(T_gate);
+    if (x->nb[0] != sizeof(float) || mul_src->nb[0] != sizeof(float) || z->nb[0] != ts || gated->nb[0] != ts ||
+        !ggml_cuda_is_aligned(z, 4*ts) || !ggml_cuda_is_aligned(gated, 4*ts)) {
+        return false;
+    }
+
+    rms_norm_gate<T_gate> gate;
+    gate.z                  = (const T_gate *) z->data;
+    gate.z_stride_row       = z->nb[1] / ts;
+    gate.z_stride_channel   = z->nb[2] / ts;
+    gate.z_stride_sample    = z->nb[3] / ts;
+    gate.dst                = (T_gate *) gated->data;
+    gate.dst_stride_row     = gated->nb[1] / ts;
+    gate.dst_stride_channel = gated->nb[2] / ts;
+    gate.dst_stride_sample  = gated->nb[3] / ts;
+
+    const uint3 mul_ncols_packed     = init_fastdiv_values(mul_src->ne[0]);
+    const uint3 mul_nrows_packed     = init_fastdiv_values(mul_src->ne[1]);
+    const uint3 mul_nchannels_packed = init_fastdiv_values(mul_src->ne[2]);
+    const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_src->ne[3]);
+    const uint3 zero_packed          = make_uint3(0, 0, 0);
+
+    const dim3 blocks_num(x->ne[1], MIN(x->ne[2], UINT16_MAX), MIN(x->ne[3], UINT16_MAX));
+    return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, void, /*do_hc_post*/false, T_gate>(
+        blocks_num, x, (float *) nullptr, x->ne[0], x->ne[2], x->ne[3],
+        x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float), eps,
+        mul_src, mul_src->nb[1] / sizeof(float), mul_src->nb[2] / sizeof(float), mul_src->nb[3] / sizeof(float),
+        mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+        nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, ctx.stream(), 1.0f, {}, {}, gate);
+}
+
+bool ggml_cuda_op_rms_norm_gate_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * mul_tensor,
+        const ggml_tensor * sigmoid, ggml_tensor * gated) {
+    GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+    switch (sigmoid->type) {
+        case GGML_TYPE_F32:
+            return rms_norm_gate_cuda<float>(ctx, rms_norm, mul_tensor, sigmoid, gated);
+        case GGML_TYPE_BF16:
+            return rms_norm_gate_cuda<nv_bfloat16>(ctx, rms_norm, mul_tensor, sigmoid, gated);
         default:
             return false;
     }
