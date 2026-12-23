@@ -11,7 +11,7 @@ struct ggml_cuda_ssm_conv_state {
     int64_t         state_ss;
     const int32_t * cols;     // [d_conv - 1] window columns per seq, null: the first d_conv - 1 columns
     int64_t         cols_ss;
-    const float *   x;        // [channels, n_t] per seq
+    const void *    x;        // [channels, n_t] per seq, of the type of the result
     int64_t         x_st;
     int64_t         x_ss;
     float *         store;    // as state
