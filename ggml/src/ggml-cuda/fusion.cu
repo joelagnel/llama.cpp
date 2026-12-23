@@ -2035,6 +2035,68 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// a qwen4exp hyper-connection step as build_hc_combine and build_hc_mix emit it, from node i:
+//  0 SIGMOID(inject)  1 SCALE  2 DSV4_HC_POST  3 RMS_NORM  4 MUL(gamma)  5 RESHAPE xn  6 RESHAPE xn  7 MUL_MAT(W_down, 5)
+//  8 SCALE  9 VIEW lo  10 SILU  11 MUL_MAT(W_up, 10)  12 RESHAPE  13 gated DSV4_HC_PRE(6, 12)
+// Only 2 (the new residual), 8 (the lo and inject rows) and 13 are read outside.
+static constexpr int HC_MIX_NODES = 14;
+
+static bool ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[HC_MIX_NODES] = {
+        GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE,
+        GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE,
+    };
+    if (i + HC_MIX_NODES > cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * const * n = cgraph->nodes + i;
+    for (int j = 0; j < HC_MIX_NODES; ++j) {
+        if (n[j]->op != ops[j]) {
+            return false;
+        }
+        // nothing but the new residual, the lo/inject rows and the mixed stream is read elsewhere
+        if (j != 2 && j != 8 && j != 13 && (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+    return ggml_get_unary_op(n[0]) == GGML_UNARY_OP_SIGMOID && ggml_get_unary_op(n[10]) == GGML_UNARY_OP_SILU &&
+        n[1]->src[0] == n[0] && n[2]->src[2] == n[1] && n[2]->src[3] == nullptr && n[3]->src[0] == n[2] &&
+        (n[4]->src[0] == n[3] || n[4]->src[1] == n[3]) && n[5]->src[0] == n[4] && n[6]->src[0] == n[5] &&
+        n[7]->src[1] == n[5] && n[8]->src[0] == n[7] && n[9]->src[0] == n[8] && n[9]->view_offs == 0 && n[10]->src[0] == n[9] &&
+        n[11]->src[1] == n[10] && n[12]->src[0] == n[11] && n[13]->src[0] == n[6] && n[13]->src[1] == n[12] &&
+        ggml_get_op_params_f32(n[1], 1) == 0.0f && ggml_get_op_params_f32(n[8], 1) == 0.0f &&
+        ggml_are_same_shape(n[0]->src[0], n[1]) && !ggml_get_src_scale(n[7], 0) && !ggml_get_src_scale(n[11], 0) &&
+        ggml_node_has_n_uses(cgraph, i + 0, 1) && ggml_node_has_n_uses(cgraph, i + 1, 1) && ggml_node_has_n_uses(cgraph, i + 3, 1) &&
+        ggml_node_has_n_uses(cgraph, i + 4, 1) && ggml_node_has_n_uses(cgraph, i + 7, 1) && ggml_node_has_n_uses(cgraph, i + 10, 1) &&
+        ggml_node_has_n_uses(cgraph, i + 11, 1) &&
+        // the views: the reshaped norm feeds the down matmul and HC_PRE
+        ggml_node_get_use_count(cgraph, i + 5) == 2 && ggml_node_get_use_count(cgraph, i + 6) == 1 &&
+        ggml_node_get_use_count(cgraph, i + 9) == 1 && ggml_node_get_use_count(cgraph, i + 12) == 1;
+}
+
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_match_hc_mix(cgraph, i)) {
+        return 0;
+    }
+    ggml_tensor * const * n = cgraph->nodes + i;
+    // the outputs must not overlap what the kernels read: the post weights, the block output, the residual and the weights
+    for (const ggml_tensor * out : { n[2], n[8], n[10], n[13] }) {
+        for (const ggml_tensor * in : { n[0]->src[0], n[2]->src[0], n[2]->src[1], n[7]->src[0], n[11]->src[0] }) {
+            if ((out != n[2] || in != n[2]->src[1]) && ggml_cuda_tensors_overlap(out, in)) {
+                return 0;
+            }
+        }
+    }
+    if (ggml_cuda_tensors_overlap(n[13], n[2]) || ggml_cuda_tensors_overlap(n[13], n[8]) || ggml_cuda_tensors_overlap(n[13], n[10]) ||
+        ggml_cuda_tensors_overlap(n[8], n[2]) || ggml_cuda_tensors_overlap(n[10], n[2]) || ggml_cuda_tensors_overlap(n[10], n[8])) {
+        return 0;
+    }
+    if (!ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, n[2], n[1], n[3], n[4], n[7], n[8], n[10], n[11], n[13])) {
+        return 0;
+    }
+    return HC_MIX_NODES - 1;
+}
+
 // qwen4exp hc_mix: MUL_MAT(W_up, lo) -> RESHAPE -> gated HC_PRE, so that the gate is never written
 static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * mm = cgraph->nodes[i];
@@ -2645,6 +2707,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    if (node->op == GGML_OP_UNARY) {
+        if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     // falls back to the hc_post fusion below when the rows cannot take the fused path
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) &&
         ggml_cuda_op_dsv4_hc_post_rms_norm_fused(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 4])) {
@@ -2708,6 +2776,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE && cgraph->nodes[i]->src[1]->op == GGML_OP_RESHAPE &&
                 cgraph->nodes[i]->src[1]->src[0]->op == GGML_OP_MUL_MAT) {
             params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1]->src[0]->src[1], cgraph->nodes[i]);
+        }
+
+        // Keep the inputs of the single-pass hyper-connection step alive until its HC_PRE so that its outputs cannot alias them.
+        if (ggml_cuda_match_hc_mix(cgraph, i)) {
+            ggml_tensor * hc_post = cgraph->nodes[i + 2];
+            for (ggml_tensor * t : { hc_post->src[0], hc_post->src[1], cgraph->nodes[i]->src[0] }) {
+                params->add_alloc_dep(params->user_data, t, cgraph->nodes[i + HC_MIX_NODES - 1]);
+            }
         }
 
         // Keep the inputs of the fused hc_post + RMS_NORM -> MUL alive until the MUL so that its outputs cannot alias them.

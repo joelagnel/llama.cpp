@@ -142,6 +142,11 @@ static const cuda_t * ggml_cuda_dense_weight_cache_get(const ggml_tensor * src0,
     return (const cuda_t *) ptr;
 }
 
+const nv_bfloat16 * ggml_cuda_dense_weight_cache_bf16(const ggml_tensor * w, cudaStream_t stream) {
+    const to_bf16_cuda_t convert = ggml_get_to_bf16_cuda(w->type);
+    return convert != nullptr ? ggml_cuda_dense_weight_cache_get<nv_bfloat16>(w, convert, stream) : nullptr;
+}
+
 // returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
