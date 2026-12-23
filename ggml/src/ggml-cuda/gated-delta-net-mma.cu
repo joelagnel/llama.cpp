@@ -423,27 +423,42 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         }
         __syncthreads();
         // inverse = (I + A)^-1 by forward substitution
-        for (int row = warp; row < C; row += warps) {
-            float x[(C + warp_size - 1) / warp_size];
-#pragma unroll
-            for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
-                const int col = lane + warp_size * j;
-                x[j] = col == row ? 1.f : (col < row ? -s.lower[s.lower_index(row, col)] : 0.f);
+        if constexpr (C == 16 && warps == 8 && V < D) {
+            // A half warp per row, rows warp and warp + 8 at once: the same operations in shorter dependency chains.
+            // Not for whole heads, which are short of registers.
+            const int row = warp + 8 * (lane / 16);
+            const int col = lane % 16;
+            float     x   = col == row ? 1.f : (col < row ? -s.lower[s.lower_index(row, col)] : 0.f);
+            for (int pivot = warp + 7; pivot > 0; --pivot) {
+                const float xp = ggml_cuda_shfl(x, (lane & 16) | pivot, 32);
+                if (pivot < row && col < pivot) {
+                    x -= xp * s.lower[s.lower_index(pivot, col)];
+                }
             }
-            for (int pivot = row - 1; pivot > 0; --pivot) {
-                const float xp = ggml_cuda_shfl(x[pivot / warp_size], pivot % warp_size, warp_size);
+            s.inverse.store(row, col, x);
+        } else {
+            for (int row = warp; row < C; row += warps) {
+                float x[(C + warp_size - 1) / warp_size];
 #pragma unroll
                 for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
                     const int col = lane + warp_size * j;
-                    if (col < pivot) {
-                        x[j] -= xp * s.lower[s.lower_index(pivot, col)];
+                    x[j] = col == row ? 1.f : (col < row ? -s.lower[s.lower_index(row, col)] : 0.f);
+                }
+                for (int pivot = row - 1; pivot > 0; --pivot) {
+                    const float xp = ggml_cuda_shfl(x[pivot / warp_size], pivot % warp_size, warp_size);
+#pragma unroll
+                    for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
+                        const int col = lane + warp_size * j;
+                        if (col < pivot) {
+                            x[j] -= xp * s.lower[s.lower_index(pivot, col)];
+                        }
                     }
                 }
-            }
 #pragma unroll
-            for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
-                if (lane + warp_size * j < C) {
-                    s.inverse.store(row, lane + warp_size * j, x[j]);
+                for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
+                    if (lane + warp_size * j < C) {
+                        s.inverse.store(row, lane + warp_size * j, x[j]);
+                    }
                 }
             }
         }
