@@ -394,14 +394,6 @@ llama_context::llama_context(
     }
 
 
-    // [EXPERIMENTAL] ragged ubatches for delta-net: the seqs of a ubatch can have different token counts
-    // LLAMA_RAGGED=1: needs a unified KV cache, and LLAMA_RS_REPLAY if the context can roll back
-    {
-        const char * env = getenv("LLAMA_RAGGED");
-        const bool supported = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
-        cparams.ragged = env && atoi(env) != 0 && supported && cparams.kv_unified &&
-            (cparams.n_rs_seq == 0 || cparams.rs_replay) && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
-    }
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
@@ -414,6 +406,15 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
+    }
+
+    // [EXPERIMENTAL] ragged ubatches for delta-net: the seqs of a ubatch can have different token counts
+    // LLAMA_RAGGED=1: needs a unified KV cache, and LLAMA_RS_REPLAY if the context can roll back
+    {
+        const char * env = getenv("LLAMA_RAGGED");
+        const bool supported = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        cparams.ragged = env && atoi(env) != 0 && supported && cparams.kv_unified &&
+            (cparams.n_rs_seq == 0 || cparams.rs_replay) && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
     }
 
     cparams.moe_cache_size      = params.moe_cache_size;
