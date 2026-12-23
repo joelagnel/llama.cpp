@@ -33,24 +33,6 @@ static __device__ __forceinline__ int64_t mxfp8_scale_offset(const int64_t r, co
         (r % 32)*16 + ((r % MXFP8_TILE_ROWS) / 32)*4 + c % MXFP8_TILE_COLS;
 }
 
-static __device__ __forceinline__ void mxfp8_load8(const nv_bfloat16 * x, float * v) {
-    const int4 raw = *(const int4 *) x;
-    const nv_bfloat162 * h = (const nv_bfloat162 *) &raw;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float2 f = __bfloat1622float2(h[j]);
-        v[2*j + 0] = f.x;
-        v[2*j + 1] = f.y;
-    }
-}
-
-static __device__ __forceinline__ void mxfp8_load8(const float * x, float * v) {
-    const float4 a = ((const float4 *) x)[0];
-    const float4 b = ((const float4 *) x)[1];
-    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-}
-
 // rows of k values (row stride s_row) to E4M3 rows of k bytes and one UE8M0 scale per 32 values,
 // the scale being the smallest power of two that keeps the block within the E4M3 range; 4 threads per block of 32
 template <typename src_t>
@@ -70,37 +52,14 @@ static __global__ void quantize_mxfp8(const src_t * __restrict__ x, uint8_t * __
         mxfp8_load8(x + r*s_row + c*MXFP8_BLOCK + p*8, v);
     }
 
-    float amax = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        amax = fmaxf(amax, fabsf(v[j]));
-    }
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, 4));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2, 4));
-
-    int e = -127;
-    if (amax > 0.0f && isfinite(amax)) {
-        e = (int) ceilf(log2f(amax / 448.0f));
-        while (e < 127 && ldexpf(amax, -e) > 448.0f) {
-            ++e;
-        }
-        while (e > -127 && ldexpf(amax, -(e - 1)) <= 448.0f) {
-            --e;
-        }
-        e = max(-127, min(127, e));
-    }
-
+    uint8_t out[8];
+    const uint8_t code = mxfp8_quantize8(v, out);
     if (!valid) {
         return;
     }
-    uint8_t out[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        out[j] = ggml_cuda_fp32_to_f8_e4m3(ldexpf(v[j], -e));
-    }
     *(uint2 *) (q + r*k + c*MXFP8_BLOCK + p*8) = *(const uint2 *) out;
     if (p == 0) {
-        sf[mxfp8_scale_offset(r, c, n_tile_k)] = (uint8_t) (e + 127);
+        sf[mxfp8_scale_offset(r, c, n_tile_k)] = code;
     }
 }
 

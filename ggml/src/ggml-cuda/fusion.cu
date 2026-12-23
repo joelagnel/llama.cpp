@@ -6,6 +6,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "grouped-nvfp4.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
@@ -2181,6 +2182,31 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
+        }
+    }
+
+    // an expert matmul on the grouped GEMM path followed by the weighted reduction: the reduction reads the GEMM rows in their
+    // expert order, so the MUL_MAT_ID result is never scattered to dst. The output may reuse the memory of the expert ids,
+    // which are read before the GEMM.
+    if (node->op == GGML_OP_MUL_MAT_ID && !scaled_mm && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+            node->src[0]->ne[1] % 8 == 0 &&
+            ggml_cuda_nvfp4_grouped_usable(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, nullptr)) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node) {
+            std::vector<ggml_op> ops(match.node_count + 1);
+            for (int j = 0; j <= match.node_count; ++j) {
+                ops[j] = cgraph->nodes[i + j]->op;
+            }
+            const int output_idx = i + match.node_count;
+            if (ggml_can_fuse_subgraph(cgraph, i, match.node_count + 1, ops.data(), &output_idx, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 1, &output_idx, 1, node->src[2])) {
+                ggml_cuda_grouped_reduce reduce;
+                reduce.expert_scale = match.expert_scale;
+                reduce.weights      = match.weights;
+                reduce.dst          = match.dst;
+                ggml_cuda_nvfp4_grouped_mul_mat_id(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, nullptr, &reduce);
+                return match.node_count;
+            }
         }
     }
 

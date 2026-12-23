@@ -460,6 +460,23 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
 };
 
 // GGML_OP_MUL_MAT_ID
+// values in [-1, 1] times a power of two from 2^-6 to 2^6 per run of 32 along the rows
+static void init_tensor_block_scales(ggml_tensor * t, std::default_random_engine & rng) {
+    std::uniform_real_distribution<float> val(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> exp(-6, 6);
+    const int64_t ne = ggml_nelements(t);
+    std::vector<float> data(ne);
+    for (int64_t i = 0; i < ne; i += 32) {
+        const float scale = ldexpf(1.0f, exp(rng));
+        for (int64_t j = i; j < std::min(ne, i + 32); ++j) {
+            data[j] = scale*val(rng);
+        }
+    }
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    ggml_quantize_chunk(t->type, data.data(), buf.data(), 0, ne/t->ne[0], t->ne[0], nullptr);
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 // a dense matmul of a weight tensor with many src1 columns, whose blocks of 32 values along K have power-of-two magnitudes
 // from 2^-6 to 2^6, so that block-scaled paths (CUDA GGML_CUDA_DENSE_MXFP8) are checked with a different scale per block
 struct test_mul_mat_block_scales : public test_case {
@@ -517,20 +534,99 @@ struct test_mul_mat_block_scales : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         std::default_random_engine rng(4321);
-        std::uniform_real_distribution<float> val(-1.0f, 1.0f);
-        std::uniform_int_distribution<int> exp(-6, 6);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            const int64_t ne = ggml_nelements(t);
-            std::vector<float> data(ne);
-            for (int64_t i = 0; i < ne; i += 32) {
-                const float scale = ldexpf(1.0f, exp(rng));
-                for (int64_t j = i; j < std::min(ne, i + 32); ++j) {
-                    data[j] = scale*val(rng);
-                }
+            init_tensor_block_scales(t, rng);
+        }
+    }
+};
+
+// the MUL_MAT_ID of a down projection (one src1 row per expert slot) with the values of test_mul_mat_block_scales,
+// and n_used distinct experts per token drawn from all n_mats, so that the experts get different numbers of rows.
+// reduce: followed by the weighted sum of the expert outputs of a token, as llm_graph_context::build_moe_ffn builds it,
+// 1: experts * weights, 2: (experts * expert_scale) * weights
+struct test_mul_mat_id_block_scales : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int reduce;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_BLOCK_SCALES";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, reduce);
+    }
+
+    bool run_whole_graph() override { return reduce != 0; }
+
+    double max_nmse_err() override {
+        // E4M3 keeps 3 mantissa bits of both operands
+        return getenv("GGML_CUDA_MXFP8_GROUPED") != nullptr ? 5e-3 : 5e-4;
+    }
+
+    test_mul_mat_id_block_scales(ggml_type type_a = GGML_TYPE_Q8_0, int n_mats = 16, int n_used = 4, int64_t m = 256, int64_t n = 256, int64_t k = 512,
+            int reduce = 0)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), reduce(reduce) {}
+
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, k, n_used, n);
+        ggml_set_name(as, "as");
+        ggml_set_name(ids, "ids");
+        ggml_set_name(b, "b");
+
+        const ggml_type prev = ggml_get_compute_type(ctx);
+        ggml_set_compute_type(ctx, GGML_TYPE_BF16);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        ggml_set_compute_type(ctx, prev);
+        ggml_set_name(out, "out");
+        if (reduce == 0) {
+            return out;
+        }
+        if (reduce == 2) {
+            ggml_tensor * scale = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+            ggml_set_name(scale, "expert_scale");
+            out = ggml_mul(ctx, out, scale);
+        }
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_set_name(weights, "weights");
+        out = ggml_mul(ctx, out, weights);
+        ggml_tensor * sum = nullptr;
+        for (int i = 0; i < n_used; ++i) {
+            ggml_tensor * v = ggml_view_2d(ctx, out, m, n, out->nb[2], i*out->nb[1]);
+            sum = sum ? ggml_add(ctx, sum, v) : v;
+        }
+        ggml_set_name(sum, "moe_out");
+        return sum;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_block_scales(t, rng);
+                continue;
             }
-            std::vector<uint8_t> buf(ggml_nbytes(t));
-            ggml_quantize_chunk(t->type, data.data(), buf.data(), 0, ne/t->ne[0], t->ne[0], nullptr);
-            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            std::vector<int32_t> experts(n_mats);
+            for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                for (int i = 0; i < n_mats; ++i) {
+                    experts[i] = i;
+                }
+                std::shuffle(experts.begin(), experts.end(), rng);
+                ggml_backend_tensor_set(t, experts.data(), r*t->nb[1], n_used*sizeof(int32_t));
+            }
         }
     }
 };
@@ -1279,6 +1375,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_block_scales(type_a, 272, 2050, 384));
         for (int pair : { 1, 2 }) {
             test_cases.emplace_back(new test_mul_mat_block_scales(type_a, 256, 2048, 512, pair));
+        }
+    }
+    for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        // 64 to 256 rows per expert on average, 1024 rows in all; expert rows not a multiple of the 128-row tile
+        test_cases.emplace_back(new test_mul_mat_id_block_scales(type_a, 16, 4, 256, 256, 512));
+        test_cases.emplace_back(new test_mul_mat_id_block_scales(type_a, 32, 8, 2048, 300, 512));
+        for (int reduce : { 1, 2 }) {
+            test_cases.emplace_back(new test_mul_mat_id_block_scales(type_a, 32, 8, 2048, 300, 512, reduce));
         }
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
