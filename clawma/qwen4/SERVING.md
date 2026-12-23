@@ -23,7 +23,7 @@ The settings are Recipe B from [RECIPES.md](../RECIPES.md): NVFP4-HQ weights wit
 
 ```
 M=/path/to/models
-LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 GGML_CUDA_NVFP4_GROUPED=1 build/bin/llama-server \
+LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 GGML_CUDA_NVFP4_GROUPED=1 GGML_CUDA_DENSE_WEIGHT_CACHE=1 build/bin/llama-server \
   -m  $M/Qwen4-35B-A3B-NVFP4-HQ.gguf \
   -md $M/mtp-Qwen4-35B-A3B-Q4_K.gguf \
   --spec-type draft-mtp --spec-draft-n-max 3 \
@@ -36,7 +36,7 @@ LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 GGML_CUDA_NVFP4_GROUPED=1 build/bin/llama-serve
   --host 127.0.0.1 --port 30010
 ```
 
-All weights stay in GPU memory: the NVFP4-HQ GGUF is 36 GB, and the grouped GEMM keeps about 6 GB of repacked expert weights on top. No MoE expert offload is used or needed. With Q4_K_XL (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`, no `GGML_CUDA_NVFP4_GROUPED`) the server takes 29 GB, prefills 7% slower and is more accurate (mean KLD 0.036 against 0.064).
+All weights stay in GPU memory: the NVFP4-HQ GGUF is 36 GB, the grouped GEMM keeps about 6 GB of repacked expert weights on top, and `GGML_CUDA_DENSE_WEIGHT_CACHE=1` about 6 GB of BF16 dense weights. No MoE expert offload is used or needed. With Q4_K_XL (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`, no `GGML_CUDA_NVFP4_GROUPED`) the server takes 29 GB, prefills 7% slower and is more accurate (mean KLD 0.036 against 0.064).
 
 - **Build:** use the `clawma-0.1` branch tip, configured with `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=<cutlass root>` ([PATCHES.md](../PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts)); without them the NVFP4 experts run on MMQ, 1.8% slower in server prefill. The `clawma-0.1` tag crashes with `--backend-sampling` once two requests run at once ([PATCHES.md](../PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas)).
 - **Sampling:** the server applies the model-card sampling only to requests that don't set their own. OpenClaw sends no temperature for main turns, so they use it.

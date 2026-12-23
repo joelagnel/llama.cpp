@@ -1,4 +1,4 @@
-# Patches in clawma-0.1
+# Patches in clawma-0.3
 
 ## Table of Contents
 
@@ -16,11 +16,18 @@
 - [9. Coalesced concat of a transposed source](#9-coalesced-concat-of-a-transposed-source)
 - [10. TBD: cuBLAS for large dense quantized matmuls](#10-tbd-cublas-for-large-dense-quantized-matmuls)
 - [11. CUTLASS grouped GEMM for the NVFP4 experts](#11-cutlass-grouped-gemm-for-the-nvfp4-experts)
+- [12. Overlapped loads in the fused hc_up matmul](#12-overlapped-loads-in-the-fused-hc_up-matmul)
+- [13. Cache of the converted weights of the cuBLAS path](#13-cache-of-the-converted-weights-of-the-cublas-path)
+- [14. Single-pass hyper-connection step](#14-single-pass-hyper-connection-step)
+- [15. MXFP8 dense matmuls (opt-in)](#15-mxfp8-dense-matmuls-opt-in)
+- [16. Grouped MXFP8 GEMM for the other expert weights (opt-in)](#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in)
+- [17. MoE weighted reduction fused into the grouped GEMM](#17-moe-weighted-reduction-fused-into-the-grouped-gemm)
+- [18. Loads of the fused MoE reduction in flight together](#18-loads-of-the-fused-moe-reduction-in-flight-together)
+- [19. Conv state fused with BF16 activations](#19-conv-state-fused-with-bf16-activations)
 - [Already in upstream master at the base](#already-in-upstream-master-at-the-base)
 - [Candidates (not applied)](#candidates-not-applied)
   - [C1. Fused gate/up MMQ writes the quantized src1 of the down projection](#c1-fused-gateup-mmq-writes-the-quantized-src1-of-the-down-projection)
   - [C3. No host prompt cache and no context checkpoints](#c3-no-host-prompt-cache-and-no-context-checkpoints)
-  - [C4. hc_mix without the normed-stream write](#c4-hc_mix-without-the-normed-stream-write)
   - [C5. MoE expert matmuls: one weight pass per expert](#c5-moe-expert-matmuls-one-weight-pass-per-expert)
   - [Measured on Recipe B](#measured-on-recipe-b)
 - [Tried and not carried](#tried-and-not-carried)
@@ -28,7 +35,7 @@
 
 ## Base
 
-ggml-org/llama.cpp master `06a0bf671` (2026-12-22). Every patch below is on top of it, in this order. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups, the fixes of section 6, the CUDA changes of sections 7 to 11, and the `clawma/` directory). Tag `clawma-0.1` marks the release before the fixes.
+ggml-org/llama.cpp master `06a0bf671` (2026-12-22). Every patch below is on top of it, in this order. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups, the fixes of section 6, the CUDA changes of sections 7 to 17 and 19, and the `clawma/` directory). Tag `clawma-0.1` marks the release before the fixes, `clawma-0.2` the release with sections 1 to 11, and `clawma-0.3` the release with sections 1 to 17 and 19 (section 18 was measured and not carried).
 
 ## Inventory
 
@@ -51,21 +58,35 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 | Skip the scheduler reserve when the backend sampler chain fits | [#35544](https://github.com/ggml-org/llama.cpp/pull/35544) | Candidate, not measured | about -27 ms per request with `--backend-sampling` upstream; must also clear the sampler binding of [6](#6-fixes-for-backend-sampling-with-graph-arenas) |
 | Reused host blocks for context checkpoints | [#34252](https://github.com/ggml-org/llama.cpp/pull/34252) | Candidate, not measured | -21 to -27 ms per request upstream |
 | FlashInfer kernels (attention, GDN prefill, sampling, fused MoE) | none | Dropped after study | [Tried and not carried](#tried-and-not-carried) |
-| Fused hc_post + RMS_NORM -> MUL: the combine writes the new residual and the next hc_mix norm in one pass | none (Clawma) | Applied | [7](#7-fused-hc_post-and-the-next-hc_mix-norm) |
-| Fused hc_up matmul + gated HC_PRE: the stream gate is never written | none (Clawma) | Applied | [8](#8-fused-hc_up-matmul-and-gated-hc_pre) |
-| Coalesced concat along dim 0 of a transposed source (GDN conv input) | none (Clawma) | Applied | [9](#9-coalesced-concat-of-a-transposed-source) |
-| cuBLAS instead of MMQ for dense quantized matmuls of 2,048+ tokens on sm_12x | none (Clawma) | Applied, **TBD**: heuristic threshold, revisit before upstreaming | [10](#10-tbd-cublas-for-large-dense-quantized-matmuls) |
+| Fused hc_post + RMS_NORM -> MUL: the combine writes the new residual and the next hc_mix norm in one pass | none (Clawma) | Applied, always on | [7](#7-fused-hc_post-and-the-next-hc_mix-norm) |
+| Fused hc_up matmul + gated HC_PRE: the stream gate is never written | none (Clawma) | Applied, always on | [8](#8-fused-hc_up-matmul-and-gated-hc_pre) |
+| Coalesced concat along dim 0 of a transposed source (GDN conv input) | none (Clawma) | Applied, always on | [9](#9-coalesced-concat-of-a-transposed-source) |
+| cuBLAS instead of MMQ for dense quantized matmuls of 2,048+ tokens on sm_12x | none (Clawma) | Applied, always on, **TBD**: heuristic threshold, revisit before upstreaming | [10](#10-tbd-cublas-for-large-dense-quantized-matmuls) |
 | cuBLAS for the MoE experts as well | none (Clawma) | Rejected: prefill -46% | [10](#10-tbd-cublas-for-large-dense-quantized-matmuls) |
 | NVFP4 experts with Q4_K / Q8_0 dense layers (hybrid GGUFs), with sections 7 to 9 | weights | Rejected: prefill unchanged, KLD 0.083 to 0.101 | [10](#10-tbd-cublas-for-large-dense-quantized-matmuls) |
-| NVFP4-HQ weights (FP4 activations) instead of UD-Q4_K_XL | weights | Deployed: server 8k prefill +5%, `llama-bench` prefill +7%, decode +3%; KLD 0.036 -> 0.064 accepted; AA accuracy battery running | [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2) |
+| NVFP4-HQ weights (FP4 activations) instead of UD-Q4_K_XL | weights | Deployed: server 8k prefill +5%, `llama-bench` prefill +7%, decode +3%; KLD 0.036 -> 0.064 accepted; AA battery GREEN for the clawma-0.3 configuration (Stage 0 and 1) | [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2) |
+| Overlapped loads (register prefetch, ldmatrix, cp.async) in the fused hc_up matmul of section 8 | none (Clawma) | Applied, always on; A/B against its revert +0.8% | [12](#12-overlapped-loads-in-the-fused-hc_up-matmul) |
+| Cache of the BF16 weights the cuBLAS path converts (`GGML_CUDA_DENSE_WEIGHT_CACHE=1`) | none (Clawma) | Applied, opt-in, deployed | [13](#13-cache-of-the-converted-weights-of-the-cublas-path) |
+| Fused hc_up matmul reading the BF16 copy of W_up from the weight cache (two-stage `cp.async` pipeline, no dequantization) | none (experiment) | Rejected: `llama-bench` 8k 4,483 / 4,479 vs 4,512 / 4,478 tok/s, same perplexity; the q8_0 dequantization is not what limits the kernel in the model | [12](#12-overlapped-loads-in-the-fused-hc_up-matmul) |
+| cuBLAS output padded to 16-byte rows (the 260-row hc down/inject matmul runs an `align2` kernel) | none (experiment) | Rejected: 418 vs 423 us, no change; that matmul already runs near its bandwidth floor in the model | [12](#12-overlapped-loads-in-the-fused-hc_up-matmul) |
+| NVFP4 expert down weights on the grouped GEMM (`GGML_CUDA_NVFP4_GROUPED_MIN_K=512`) | weights | Rejected: the hybrid GGUF with NVFP4 down weights prefills no faster grouped (8k 4,314 / 4,385 vs 4,467 / 4,078 tok/s with the down projection on MMQ), and `llama-quantize` cannot write NVFP4 (it needs a per-tensor weight scale) | [13](#13-cache-of-the-converted-weights-of-the-cublas-path) |
 | `-b 8192 -ub 8192` | server flags | Rejected: 8k prefill -1.7% | [RECIPES.md](RECIPES.md#configuration-ledger) |
 | MoE MMQ tiles sized to each expert's tokens (one weight pass per expert) | none (Clawma) | Candidate, design | [C5](#c5-moe-expert-matmuls-one-weight-pass-per-expert) |
 | MoE MMQ tile width 64, 96 or 112 instead of 128 | none (experiment) | Rejected: no change or slower | [C5](#c5-moe-expert-matmuls-one-weight-pass-per-expert) |
-| hc_mix without the normed-stream write: section 7 writes the per-token rstd, section 8 rebuilds `xn` from the residual | none (Clawma) | Candidate, not written | [C4](#c4-hc_mix-without-the-normed-stream-write) |
+| Single-pass hyper-connection step: the combine, the norm statistics and the down/inject matmul in one pass, `xn` never written, section 8 rebuilds it from the residual (was candidate C4) | none (Clawma) | Applied, always on | [14](#14-single-pass-hyper-connection-step) |
+| First version of 14: one block per 32 tokens and all four streams, no reduce kernel | none (experiment) | Rejected: `llama-bench` prefill -0.5% to -1.3%; the weights are re-read from L2 for every 32 tokens | [14](#14-single-pass-hyper-connection-step) |
+| MXFP8 x MXFP8 cuBLASLt GEMMs for the dense matmuls (`GGML_CUDA_DENSE_MXFP8=1`) | none (Clawma) | Applied, opt-in, deployed 2026-12-23 (mean KLD 0.0644 -> 0.0755); AA battery GREEN with 16 and 17 | [15](#15-mxfp8-dense-matmuls-opt-in) |
+| Grouped MXFP8 x MXFP8 CUTLASS GEMM for the Q8_0 and Q6_K experts (`GGML_CUDA_MXFP8_GROUPED=1`) | none (Clawma) | Applied, opt-in, deployed (with 17) | [16](#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in) |
+| MoE weighted reduction read straight from the grouped GEMM rows | none (Clawma) | Applied, on with 16, deployed | [17](#17-moe-weighted-reduction-fused-into-the-grouped-gemm) |
+| Grouped MXFP8 down projection with the scatter epilogue | none (experiment) | Superseded by 17: `llama-bench` 8k +0.1% to +0.7%, the scatter ate the GEMM gain | [16](#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in) |
+| MXFP8 dense matmuls quantizing src1 for every matmul (no reuse) | none (experiment) | Superseded: `llama-bench` 8k +2.9% to +3.3%; the 616 quantize calls cost 56 ms per ubatch | [15](#15-mxfp8-dense-matmuls-opt-in) |
+| Loads of up to 8 slots in flight together in the fused MoE reduction of 17 | none (Clawma) | Rejected after an A/B: `llama-bench` 4k -0.1%, 8k 0.0% (4 interleaved rounds); not in clawma-0.3 | [18](#18-loads-of-the-fused-moe-reduction-in-flight-together) |
+| Conv-state fusion (cast, concat, store, `ssm_conv`, SILU) with BF16 activations, plain and replay graphs | none (Clawma) | Applied, always on | [19](#19-conv-state-fused-with-bf16-activations) |
+| Grouped NVFP4 and MXFP8 GEMMs only for weights in a weights buffer (stale converted weights with `--cpu-moe`) | none (Clawma) | Applied, fix | [11](#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
 | `-cram 0 -ctxcp 0` (no host prompt cache, no context checkpoints) | server flags | Rejected: AgentPerf -64% | [C3](#c3-no-host-prompt-cache-and-no-context-checkpoints) |
 | Pinned host pool for prompt-cache saves | [#34886](https://github.com/ggml-org/llama.cpp/pull/34886) | Candidate, not measured | [DEADENDS.md](DEADENDS.md) |
 | Scheduler context sizing | [#31274](https://github.com/ggml-org/llama.cpp/pull/31274) | Candidate, not measured | [DEADENDS.md](DEADENDS.md) |
-| CUTLASS grouped GEMM for NVFP4 experts | none (Clawma) | Applied, opt-in (`GGML_CUDA_NVFP4_GROUPED=1`, deployed); dropped on 2026-12-21 for an accuracy gap that turned out to be the FP4 activations | [11](#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
+| CUTLASS grouped GEMM for NVFP4 experts | none (Clawma) | Applied, opt-in (`GGML_CUDA_NVFP4_GROUPED=1`), deployed; dropped on 2026-12-21 for an accuracy gap that turned out to be the FP4 activations | [11](#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
 | Hyper-connection norm alias / fused `hc_post` + norm (earlier attempt, F32 at `-ub 2048`) | none (Clawma) | Dropped; superseded by [7](#7-fused-hc_post-and-the-next-hc_mix-norm) | [Tried and not carried](#tried-and-not-carried) |
 | Adaptive MTP draft length | upstream option | Dropped | [Tried and not carried](#tried-and-not-carried) |
 | Host top-k sampling fast path | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
@@ -74,7 +95,7 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 
 | # | Patch | Upstream PR | Original author | Switch | Measured effect (DGX Spark GB10, Qwen4-35B-A3B) | Accuracy |
 |---|---|---|---|---|---|---|
-| 1 | Ragged ubatches for GDN hybrid models | [#32337](https://github.com/ggml-org/llama.cpp/pull/32337) | Aman Gupta (am17an) | `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` + `-kvu` | SpeedBench C=4 aggregate 91.4 -> 168.5 tok/s (+84%), C=16 218.1 -> 270.8 (+24%) | logits unchanged |
+| 1 | Ragged ubatches for GDN hybrid models | [#32337](https://github.com/ggml-org/llama.cpp/pull/32337) | Aman Gupta (am17an) | `LLAMA_RAGGED=1` + `-kvu` | SpeedBench C=4 aggregate 91.4 -> 168.5 tok/s (+84%), C=16 218.1 -> 270.8 (+24%) | logits unchanged |
 | 2 | Graph arenas per topology | [#31156](https://github.com/ggml-org/llama.cpp/pull/31156) | Aman Gupta (am17an) | always on | single slot 77.5 -> 76.0 tok/s (noise); concurrency effect not isolated | logits unchanged |
 | 3 | Reduced draft LM head | [#31031](https://github.com/ggml-org/llama.cpp/pull/31031) | Pranesh Gonegandla | `--spec-draft-vocab FILE` | single slot 73.5 -> 88.3 tok/s (+20%, indicative) | logits unchanged; draft acceptance unchanged |
 | 4 | NVTX range per graph node | none (Clawma) | Joel Fernandes | `GGML_CUDA_NVTX=1` | off by default, no effect | no numerical change |
@@ -85,6 +106,14 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 | 9 | Coalesced concat of a transposed source | none (Clawma) | Joel Fernandes | always on (CUDA) | 8k prefill +1.2% to +2.2%; with 7 and 8, +6.0% (8k) and +6.7% (4k) | exact copy |
 | 10 | cuBLAS for large dense quantized matmuls (**TBD**) | none (Clawma) | Joel Fernandes | always on (sm_12x, 2,048+ tokens) | 8k prefill +4.8% to +5.8% on top of 7 to 9, decode unchanged | mean KLD 0.0370 -> 0.0363 |
 | 11 | CUTLASS grouped GEMM for the NVFP4 experts | none (Clawma) | Joel Fernandes | `GGML_CUDA_NVFP4_GROUPED=1`, build option (sm_120/121) | NVFP4-HQ: server 8k prefill +1.8%, `llama-bench` 8k +2.7%, 4k +3.0%, decode unchanged | mean KLD 0.0645 -> 0.0636 |
+| 12 | Overlapped loads in the fused hc_up matmul | none (Clawma) | Joel Fernandes | always on (CUDA, 64+ tokens) | kernel 778 -> 671 us at 4,096 tokens (-14%); `llama-bench` 4k and 8k +0.8% against its revert | same arithmetic |
+| 13 | Cache of the converted weights of the cuBLAS path | none (Clawma) | Joel Fernandes | `GGML_CUDA_DENSE_WEIGHT_CACHE=1` | with 12: server 8k prefill +3.5% (3,524 -> 3,647), `llama-bench` 8k +2.8% to +3.7%, decode unchanged | identical (same perplexity) |
+| 14 | Single-pass hyper-connection step | none (Clawma) | Joel Fernandes | always on (CUDA, BF16 streams, 64+ tokens) | server 8k prefill +3.2% (3,655 -> 3,771), `llama-bench` 8k +2.1% to +2.8%, decode unchanged | mean KLD vs BF16 0.0636 -> 0.0644 (+/- 0.0017) |
+| 15 | MXFP8 dense matmuls | none (Clawma) | Joel Fernandes | `GGML_CUDA_DENSE_MXFP8=1` (Blackwell, 512+ tokens) | server 8k prefill +4.4% (3,759 -> 3,926), `llama-bench` 8k +4.4% to +5.4%, 4k +5.5% to +6.0%, decode unchanged | mean KLD vs BF16 0.0644 -> 0.0755 |
+| 16 | Grouped MXFP8 GEMM for the other expert weights | none (Clawma) | Joel Fernandes | `GGML_CUDA_MXFP8_GROUPED=1` (Blackwell, CUTLASS build) | with 17 | with 17 |
+| 17 | MoE weighted reduction fused into the grouped GEMM | none (Clawma) | Joel Fernandes | with 16 | with 16: server 8k prefill +6.1% (3,913 -> 4,152), `llama-bench` 8k +6.6%, 4k +7.2%, decode unchanged | with 16: mean KLD vs BF16 0.0755 -> 0.0781 |
+| 18 | Loads of the fused MoE reduction in flight together (**not carried**) | none (Clawma) | Joel Fernandes | with 16 | reduction 0.96 -> 0.68 ms per call; `llama-bench` 4k -0.1%, 8k 0.0% against its revert | unchanged (same order) |
+| 19 | Conv state fused with BF16 activations | none (Clawma) | Joel Fernandes | always on (CUDA, BF16 activations) | server 8k prefill +6.9% (4,078 -> 4,359), `llama-bench` 4k and 8k +3.0% to +3.7%, SpeedBench C=1 107.2 -> 108.4 | bit-exact |
 
 All five together (no BF16), against upstream master: SpeedBench C=1 per user 91.3 -> 107.8 tok/s, C=4 aggregate 91.4 -> 179.0, C=16 218.1 -> 275.0; AgentPerf single replay output 94.9 -> 111.6 tok/s, end-to-end 67.2 -> 75.4; four parallel replays 94.8 -> 100.5; cold 8k prefill 2,006 -> 2,098. Perplexity ratio against stock master 1.00069 +/- 0.00025, mean KLD about 0. Full tables in [RECIPES.md](RECIPES.md) and [BASELINE.md](BASELINE.md).
 
@@ -94,7 +123,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 - Commits: `603733bdd` (core, CPU and CUDA), `ecb8bed2e` (qwen4exp support), `1471d8ee9` (glm5-next call-site fix), `90bb4c514` (ragged q slice table of `flash_attn_ext` kept in `src[8]`), `f996a5024` (length-aware `kv_rows` CUDA flash-attention kernels), `8aab88fee` (op tests).
 - What it does: with several sequences in flight, upstream splits a batch into per-sequence ubatches of equal length for gated-delta-net (GDN) hybrid models, so 16 slots cost 16 small graphs per step. Ragged batching packs sequences of different lengths into one ubatch and runs the recurrent layers per sequence inside it, so the matmuls see one large batch.
 - Port notes: the PR predates `qwen4exp`; Clawma adds the qwen4exp hooks and fixes the glm5-next call site. The CUDA ragged flash-attention kernels pass `test-backend-ops` (90/90 ragged cases, full flash-attention suite 5,049/5,049) but the graph still uses the plain-mask path for ragged ubatches, so the measured gain comes from the GDN path.
-- Enable: `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` in the environment and `-kvu` (unified KV cache). Keep all three together.
+- Enable: `LLAMA_RAGGED=1` in the environment and `-kvu` (unified KV cache). Keep both together. Docs before clawma-0.3 also set `LLAMA_RS_REPLAY=1`: nothing reads it (it appears only in a code comment). The recurrent-state replay that rollback needs is on whenever MTP drafting is, so `llama-bench` (no MTP) and the server build different conv-state graphs.
 - Performance (alone, on the older base `6a72ead81`): SpeedBench coding C=4 aggregate 91.4 -> 168.5 tok/s (+84%), per user 24.8 -> 46.0; C=16 aggregate 218.1 -> 270.8 (+24%); AgentPerf four parallel replays 94.8 -> 96.3. Single request unchanged.
 - Accuracy: does not change the target logits (stack check: PPL ratio 1.00069 +/- 0.00025, mean KLD about 0).
 
@@ -135,7 +164,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 ## 6. Fixes for backend sampling with graph arenas
 
-- Commits: `0094012df` (graph arena reuse with backend samplers), `9e56533fd` (ragged check order). Clawma, not upstream: both bugs come from combining patches 1 and 2 with upstream code.
+- Commits: `90a6e9c40` (graph arena reuse with backend samplers), `961acaf12` (ragged check order). Clawma, not upstream: both bugs come from combining patches 1 and 2 with upstream code.
 - Bug 1: with `--backend-sampling` and more than one slot, the server crashed within a minute under agent load (an Xid 31 MMU fault, then SIGSEGV in `cudaGraphLaunch`). A backend sampler keeps the input tensors of the last graph that built its chain, such as the random uniforms of `dist`. With graph arenas (patch 2), a reused arena is not always that graph, so the uniforms were written at another graph's offsets in the shared compute buffer, over the reused graph's row indices. Upstream keeps one previous graph and is not affected: the same flags ran 160 AgentPerf requests without a crash.
 - Fix 1: an arena is reused with backend samplers only if it is the graph that last built their chains; otherwise it is rebuilt. A reserve build or an invalidation clears the record.
 - Bug 2: the `LLAMA_RAGGED` check read `cparams.kv_unified` before it was assigned. Fix 2 moves the check after the assignment.
@@ -144,7 +173,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 ## 7. Fused hc_post and the next hc_mix norm
 
-- Commit: `553be222e` (Clawma).
+- Commit: `f1e3d6b69` (Clawma).
 - Why: the hyper-connection chain was about 22% of Recipe B prefill GPU time and its largest gap to HyperFlare ([qwen4/RESULTS.md](qwen4/RESULTS.md#where-prefill-time-goes-recipe-b)). Every pass over the 4-stream BF16 residual costs about 0.5 to 0.7 ms per 4,096-token ubatch at about 210 to 250 GB/s. The combine (`hc_post`) wrote the residual and the next norm read it straight back.
 - What it does: the vec path of `rms_norm_f32` optionally computes `residual + block_out*2*sigmoid(inject)` itself, writes it as the new residual, and normalizes the rounded values; it still writes the q8_1 rows for the down/inject matmul. `graph_optimize` keeps the block output, the residual and the inject weights alive until the MUL, so the fused outputs cannot alias them. Rows that cannot take the vec path fall back to the unfused ops.
 - Test: `test-backend-ops -o DSV4_HC_POST_NORM`, 18 cases (F32 and BF16, `n_embd` 96, 200 and 2048, 1 to 64 tokens). With the residual store removed, every case fails, so the fused path is the one tested.
@@ -153,7 +182,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 ## 8. Fused hc_up matmul and gated HC_PRE
 
-- Commit: `1d1d0a6f3` (Clawma). The same fusion exists in an internal native Qwen4 engine, which computes the stream mix in the epilogue of its hc up-projection GEMM; this is an independent implementation in ggml.
+- Commit: `c9d48535c` (Clawma). The same fusion exists in an internal native Qwen4 engine, which computes the stream mix in the epilogue of its hc up-projection GEMM; this is an independent implementation in ggml.
 - Why: `hc_mix` wrote the 4-stream gate `W_up @ lo` (as large as the residual) and the gated `HC_PRE` read it back together with the normed streams.
 - What it does: one tensor-core kernel (BF16 `mma.sync`) computes the gate for all 4 streams of 16 embedding columns per warp from the Q8_0 weights and BF16 `lo`, applies the sigmoid in registers after rounding the gate to BF16 as the matmul would, and sums the gated streams in the order of `dsv4_hc_pre`. The normed streams and the output go through shared memory with 16-byte accesses. It runs for batches of 64 tokens or more; decode keeps the matrix-vector kernels (a first version without that limit cost 6% of decode).
 - Test: `test-backend-ops -o DSV4_HC_UP_PRE`, 15 cases (`n_embd` 32, 64, 2048; 1, 7, 64, 65, 130 tokens). With the output doubled, the 9 fused cases fail and the 6 unfused ones pass.
@@ -162,7 +191,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 ## 9. Coalesced concat of a transposed source
 
-- Commit: `ae64849ad` (Clawma; generic, a candidate for upstream).
+- Commit: `5800fa40d` (Clawma; generic, a candidate for upstream).
 - Why: Gated DeltaNet layers build the conv input as `concat(state, transpose(x), 0)`. With BF16 activations it took the generic non-contiguous kernel, which reads `x` one element at a time with a stride of a whole row. It took 1.35 to 3.7 ms per call on identical work depending on the run (up to 9% of prefill); the existing fused conv-state kernel only handles F32.
 - What it does: a 32x32 tile goes through shared memory, so the reads of `x` and the writes of the conv input are both coalesced.
 - Test: `test-backend-ops -o CONCAT`, 6 new cases (F32 and BF16, 32 to 4,096 tokens, partial tiles); 260/260 pass. With a wrong tile index every transposed case fails.
@@ -173,7 +202,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 ## 10. TBD: cuBLAS for large dense quantized matmuls
 
 - Status: **TBD**, kept in the tree and to be revisited before any upstream submission. The 2,048-token threshold and the sm_12x gate are a heuristic tuned on one GPU (GB10) and one model, not derived from a cost model. A rule fit for upstream would weigh, per device and shape, the weight dequantization, the activation quantization that MMQ needs, and the GEMM throughput of each path. It stays because it is measured faster on the deployed setup.
-- Commit: `bbb22d7a5` (Clawma), titled with a `TBD:` prefix.
+- Commit: `69bfdbe96` (Clawma), titled with a `TBD:` prefix.
 - Why: on any GPU with tensor cores, `ggml_cuda_should_use_mmq` chose MMQ for every quantized matmul at every batch size. The cuBLAS path (dequantize the weights to BF16/F16, then a tensor-core GEMM) was therefore never used for quantized weights. After sections 7 to 9, the dense Q8_0 MMQ was 13% of Recipe B prefill. The NVIDIA NVFP4 GGUF, whose dense layers are BF16 and run on cuBLAS, prefilled 9% faster than Q4_K_XL with the same build. Hybrids with NVFP4 experts but quantized dense layers did not prefill faster, so the gain came from the dense path.
 - What it does: on sm_12x (RTX 50, GB10), dense matmuls (`MUL_MAT`, not `MUL_MAT_ID`) with 2,048 or more tokens take the cuBLAS path; everything else keeps MMQ/MMVQ.
 - Threshold (interleaved `llama-bench`, Recipe B):
@@ -199,15 +228,117 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 
 ## 11. CUTLASS grouped GEMM for the NVFP4 experts
 
-- Commits (Clawma): `3c6052f17` (quantize the NVFP4 activations into linear rows), `fd6ba3059` (the grouped GEMM, opt-in), `abe3f6297` (quantize broadcast activations once, skip negative expert ids, gates), `b0b5bde0a` (BF16 intermediate).
+- Commits (Clawma): `44dd01b61` (quantize the NVFP4 activations into linear rows), `4f60e250e` (the grouped GEMM, opt-in), `07bd1d3b2` (quantize broadcast activations once, skip negative expert ids, gates), `2a2f8bcaf` (BF16 intermediate).
 - Why: with NVFP4-HQ the expert gate/up matmuls (NVFP4) run on MMQ at about 23 TFLOPS. Its tiles are about half empty (about 128 tokens per expert at 4,096 tokens) and it unpacks each expert's weights once per tile; see [C5](#c5-moe-expert-matmuls-one-weight-pass-per-expert). A grouped GEMM processes all experts in one launch with one weight pass per expert.
 - What it does: for `MUL_MAT_ID` with NVFP4 weights, it builds the expert groups on the GPU (histogram, scan, row assignment), gathers the FP4-quantized activation rows in expert order and runs a CUTLASS sm_120 block-scaled grouped GEMM (`nv_float4_t` x `nv_float4_t`, 128x128x128 tiles, BF16 output). An epilogue applies the scales and the GLU of the fused gate/up and scatters the rows to `dst`. The weights are repacked once into CUTLASS layout and cached by data pointer (about 6 GB for Qwen4-35B-A3B).
-- Switches: build with `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=<cutlass root>`, run with `GGML_CUDA_NVFP4_GROUPED=1`. Used from K >= 1,024 and 32 rows per expert on average (`GGML_CUDA_NVFP4_GROUPED_MIN_K`, `GGML_CUDA_NVFP4_GROUPED_MIN_ROWS_PER_EXPERT`), so decode and the expert down projection (K=512, slower grouped) stay on MMQ. `GGML_CUDA_NVFP4_GROUPED_NOCACHE=1` repacks on every call, for tests that reuse tensor addresses. During CUDA graph capture it is only used once the weights are repacked.
+- Switches: build with `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=<cutlass root>`, run with `GGML_CUDA_NVFP4_GROUPED=1`. Used from K >= 1,024 and 32 rows per expert on average (`GGML_CUDA_NVFP4_GROUPED_MIN_K`, `GGML_CUDA_NVFP4_GROUPED_MIN_ROWS_PER_EXPERT`), so decode and the expert down projection (K=512, slower grouped) stay on MMQ. `GGML_CUDA_NVFP4_GROUPED_NOCACHE=1` repacks on every call, for tests that reuse tensor addresses. Without it the grouped path (this section and section 16) is only used for weights in a weights buffer: weights the scheduler copies into a compute buffer, as with `--cpu-moe`, reuse addresses for other weights, and the cache keyed by address served stale weights (perplexity nan) until clawma-0.3 (`ggml-cuda : fix stale expert weights in the grouped GEMMs with --cpu-moe`; `test-backend-ops -o MUL_MAT_ID_BLOCK_SCALES` covers it with `weights=0`). During CUDA graph capture it is only used once the weights are repacked.
 - Hardware: sm_120/121 only (RTX 50, RTX PRO 6000 Blackwell, GB10); it uses the CUTLASS `Sm120` kernel. Datacenter Blackwell (sm_100) would need a different CUTLASS kernel, and older GPUs have no FP4 tensor cores.
 - Test: `test-backend-ops -o MUL_MAT_ID` NVFP4 cases 103/103 with the path enabled.
 - Performance on NVFP4-HQ: `llama-bench` 8k prefill 4,254 -> 4,367 (+2.7%), 4k +3.0%, decode unchanged. Server, back to back against section 10 only: cold 8k prefill 3,484 -> 3,547 (+1.8%), AgentPerf single 80.7 -> 79.9 and SpeedBench C=1 108.5 -> 108.2 (noise). Profile per 4,096-token ubatch: grouped gate/up 66 ms plus 18 ms of epilogue; the expert down projection (Q8_0 MMQ, 124 ms) is now the largest expert cost.
 - Accuracy: mean KLD against BF16 0.0636, against 0.0645 for the MMQ NVFP4 path; both quantize the activations to FP4. The 0.073 that got the first version dropped (2026-12-21) was judged against the noise floor, not against the MMQ NVFP4 path, which also quantizes the activations to FP4; side by side the two match, so it is the FP4-activation loss, not a kernel defect ([qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2)).
-- Next: fold the GLU into the GEMM epilogue (about 2% of prefill) and a faster expert down projection.
+- Next: fold the GLU into the GEMM epilogue (about 2% of prefill). The faster expert down projection is sections 16 and 17.
+
+## 12. Overlapped loads in the fused hc_up matmul
+
+- Commit: the `ggml-cuda : overlap the loads of the fused hc_up matmul with its mma` commit (Clawma).
+- Why: per-op attribution of the deployed configuration (NVTX, 8k prefill on NVFP4-HQ) put the hyper-connection chain at 0.043 ms per token (19% of prefill): section 7's fused norm 0.0173, this kernel 0.0151 and the down/inject matmul 0.0104. The fused norm and the down/inject matmul run near their bandwidth floors; this kernel took about 0.78 ms per call against a floor of about 0.34 ms. Nsight Compute: latency bound, 13% of issue slots busy, 50% memory throughput, stalls on the MIO queue, global loads and L1/TEX throttling, 6-way bank conflicts on the shared stores.
+- What it does: the next K block's weights and `lo` rows are loaded into registers before the mma of the current one; the dequantized weights are stored with 16-byte stores; the A and B fragments are loaded with `ldmatrix`; the normed streams, read only by the epilogue, are copied with `cp.async` so the copy overlaps the matmul.
+- Performance (nsys, n_embd 2,048, 4,096 tokens): 778 -> 715 (prefetch) -> 697 (`ldmatrix`, packed stores) -> 671 us (`cp.async`), -14%. The kernel is still about twice its floor.
+- Measurement note: `test-backend-ops perf` times only the last op of a test graph, which for the fused-op test cases is the unfused op, so it cannot time these kernels; nsys over the correctness run can.
+- Rejected in the same round: padding the cuBLAS output rows to 16 bytes for the 260-row down/inject matmul (`align2` kernel) changed nothing (418 vs 423 us per call).
+- End to end, against the same tree with this commit reverted, 4 interleaved `llama-bench` rounds (NVFP4-HQ, Recipe B environment): 4k 5,451 -> 5,495 tok/s, 8k 5,314 -> 5,355 (+0.8% each), ahead in all 8 pairs. Small but consistent, so it stays.
+- Test: `test-backend-ops -o DSV4_HC_UP_PRE` 15/15.
+
+## 13. Cache of the converted weights of the cuBLAS path
+
+- Commit: the `ggml-cuda : optional cache of the converted weights of the cuBLAS matmul path` commit (Clawma).
+- Why: with section 10, dense matmuls of 2,048+ tokens convert their Q8_0 weights to BF16 on every call: 348 conversion kernels and about 6 GB of writes per 4,096-token ubatch for Qwen4-35B-A3B, about 24 ms (2.5% of prefill).
+- What it does: with `GGML_CUDA_DENSE_WEIGHT_CACHE=1`, a weight-buffer tensor that the cuBLAS path converts is converted once and kept, keyed by device, address, type and size. Nothing is cached while a CUDA graph is captured. It costs 2 bytes of device memory per cached weight (about 6 GB here), and the weights must not change while the process runs.
+- Test: `llama-perplexity` (4 x 4,096 tokens, NVFP4-HQ) gives the same result with and without the cache (5.6653 +/- 0.15726). `test-backend-ops` does not reach the cache: its weights are not in weight buffers.
+- Key: entries are keyed by the converted type, not its size, so an F16 and a BF16 copy of one weight cannot collide (fixed when section 14 started reading BF16 copies directly).
+- Performance with section 12, NVFP4-HQ, `llama-bench` two interleaved rounds: 8k prefill 4,302 / 4,324 -> 4,459 / 4,443 tok/s (+2.8% to +3.7%), 4k +1.8% to +2.9%, decode unchanged. Server, back to back against section 11: cold 8k prefill 3,524 -> 3,647 tok/s (+3.5%), AgentPerf single 81.2 -> 81.3, SpeedBench C=1 109.9 -> 109.9 per user.
+
+## 14. Single-pass hyper-connection step
+
+- Commit: the `ggml-cuda : single-pass hyper-connection step for qwen4exp prefill` commit (Clawma). This was candidate C4.
+- Why: after sections 7, 8, 12 and 13, a hyper-connection step still ran three kernels (nsys, 4,096 tokens, per call): section 7's fused norm (999 us), the cuBLAS down/inject matmul (549 us) and section 8's kernel (737 us). The norm wrote the normed streams `xn` (16 KB per token) only for the two kernels after it to read back. An earlier probe that added one extra 67 MB write per norm call cost 2.9% of prefill, so dropping that write and the matmul's read of it was worth a few percent.
+- What it does: the 14 graph nodes from the combine's SIGMOID to the gated HC_PRE run as three kernels, and `xn` is never written.
+  - Kernel 1 takes 128 tokens of one stream per block. It combines, writes the new residual and the stream's rstd, and multiplies gamma*residual (rounded to BF16) by that stream's columns of the BF16 down/inject weights with `mma`. It writes the F32 partial product scaled by the rstd, so the normalization happens after the product. The weights come from the section 13 cache when it is on, else they are converted per call.
+  - Kernel 2 sums the four partial products in a fixed order and writes the scaled lo and inject rows and the SILU of the lo rows, each rounded to BF16 as the unfused ops round it.
+  - Section 8's kernel reads the new residual instead of `xn` and normalizes it in its epilogue, rounded as section 7 rounds it.
+  - It runs for BF16 streams and 64 or more tokens; otherwise sections 7 and 8 run. `graph_optimize` keeps the block output, the residual and the inject weights alive until the HC_PRE.
+- Test: `test-backend-ops -o DSV4_HC_MIX`, 12 cases (`n_embd` 32, 64, 2048; 7, 64, 65, 130 tokens), and up to 4,096 tokens in a scratch run. With the rstd scaling of section 8's epilogue removed, or one stream left out of the reduce, the 9 fused cases fail and the 7-token cases (old path) pass. The NMSE against the CPU is the same as for sections 7 and 8 (about 7e-5 at `n_embd` 2048).
+- Performance, NVFP4-HQ, against the deployed build (sections 7 to 13):
+  - `llama-bench`, two interleaved rounds: 8k prefill 4,488 / 4,539 -> 4,614 / 4,636 tok/s (+2.1% to +2.8%), 4k 4,626 / 4,597 -> 4,713 / 4,688 (+1.9% to +2.0%), decode unchanged.
+  - Server, back to back: cold 8k prefill 3,655 -> 3,771 tok/s (+3.2%), AgentPerf single end to end 81.8 -> 83.8 tok/s, SpeedBench C=1 107.6 -> 108.1 per user.
+- Accuracy: not bit-identical, because the matmul input is gamma*residual rounded to BF16 instead of the normed value rounded to BF16. wikitext-2, 12 x 2,048 tokens against the BF16 reference: mean KLD 0.0636 -> 0.0644 (+/- 0.0017), same top token 90.20% -> 90.32%, PPL ratio 1.0048 -> 1.0039. Against the deployed build itself the mean KLD is 0.053: MoE routing flips move the logits sideways, not further from BF16. Perplexity, 4 x 4,096 tokens: 5.6653 -> 5.6938 (+/- 0.158).
+- Rejected first version: one block per 32 tokens with all four streams, the rstd scaling done in registers and no reduce kernel. It was 0.5% to 1.3% slower than the deployed build (perplexity 5.6672). Its kernel took 1,688 us per call against 1,548 us for the norm and matmul it replaced: its 128 blocks re-read the 4.3 MB weight matrix from L2 for every 32 tokens (545 MB per call) and ran 256 synchronized steps each, in 1.33 waves. Splitting by stream reads the weights once per 128 tokens and needs 64 steps per block.
+- Hardware scope: BF16 `mma.sync`, so NVIDIA Ampere or newer; only hyper-connection (qwen4exp) models.
+
+## 15. MXFP8 dense matmuls (opt-in)
+
+- Commit: the `ggml-cuda : optional MXFP8 cuBLASLt path for dense matmuls of weights` commit (Clawma).
+- Status: opt-in, deployed in clawma-0.3 (`GGML_CUDA_DENSE_MXFP8=1`).
+- Why: with section 10, the dense matmuls of 2,048+ tokens (GDN and attention projections, the shared expert, the router) run as BF16 cuBLAS GEMMs, about 145 ms per 4,096-token ubatch. HyperFlare runs its dense layers in MXFP8. A cuBLASLt micro-benchmark on the Spark (4,096 tokens) gave the same shapes at 85 to 91 TFLOPS in BF16, 145 to 185 in MXFP8 and 175 to 310 in NVFP4; for example `[2048 -> 8192]` takes 1.62 ms in BF16 and 0.90 ms in MXFP8.
+- What it does: with `GGML_CUDA_DENSE_MXFP8=1` on Blackwell, a matmul of a weight tensor with 512 or more src1 columns that would take cuBLAS runs as a block-scaled MXFP8 x MXFP8 cuBLASLt GEMM: E4M3 values with one power-of-two scale per 32 values along K (the OCP MX format), in the cuBLASLt `VEC32_UE8M0` scale layout.
+  - The weights are converted once (through BF16 for quantized types) and kept: 1 byte per weight plus the scales, half of what the section 13 BF16 copies take.
+  - src1 is quantized per call into a buffer per stream, and the next matmul that reads the same tensor in the same `graph_compute` call reuses it. Without that reuse the 616 quantize calls cost 56 ms per ubatch and the gain was +2.9% to +3.3%.
+- Test: `test-backend-ops -o MUL_MAT_BLOCK_SCALES`, 8 cases (Q8_0 and BF16 weights, whole and partial 128-row scale tiles, one matmul or two). Each block of 32 values gets its own power-of-two magnitude, so a wrong scale layout fails every case (NMSE 1.49); with the reuse ignoring which tensor it holds, the two cases whose matmuls read different tensors fail.
+- Performance, NVFP4-HQ, on top of section 14:
+  - `llama-bench`, two interleaved rounds: 8k prefill 4,596 / 4,638 -> 4,846 / 4,844 tok/s (+4.4% to +5.4%), 4k 4,693 / 4,723 -> 4,974 / 4,983 (+5.5% to +6.0%), decode unchanged.
+  - Server, back to back: cold 8k prefill 3,759 -> 3,926 tok/s (+4.4%), 55% of HyperFlare 0.7.9; AgentPerf single end to end 83.7 -> 83.1 tok/s; SpeedBench C=1 106.8 -> 109.7 per user.
+  - nsys: the dense GEMMs take about 85 ms instead of 140 ms per ubatch; quantizing src1 costs the rest.
+- Accuracy: wikitext-2, 12 x 2,048 tokens against the BF16 reference: mean KLD 0.0644 -> 0.0755, same top token 90.32% -> 89.47%, PPL ratio 1.0039 -> 1.0014. Deployed on 2026-12-23 ahead of the AA battery. The battery for the clawma-0.3 configuration (sections 15 to 17 on), run on an RTX PRO 6000, is GREEN overall: Stage 0 KL all, net of the BF16 floor, 0.037, same top token 92.7%; every Stage 1 part GREEN ([qwen4/RESULTS.md](qwen4/RESULTS.md#aa-deployment-accuracy-battery)). The live service then measured 4,276 to 4,279 tok/s on an 8k `/completion` probe after a first request of 3,268 (the weights are converted on first use); that probe is not the suite's method.
+- Next: write the MXFP8 src1 in the producers (the fused norms), as section 7 does for q8_1, so that no matmul quantizes its input.
+- Hardware scope: Blackwell only (block-scaled FP8 MMA); cuBLASLt 12.8 or newer.
+
+## 16. Grouped MXFP8 GEMM for the other expert weights (opt-in)
+
+- Commit: `ggml-cuda : grouped MXFP8 GEMM for the other expert weight types (opt-in)` (Clawma), together with section 17. It also moves the MXFP8 block quantizer of section 15 to `mxfp8.cuh`, so both paths share it.
+- Status: opt-in, deployed in clawma-0.3 together with section 17 (`GGML_CUDA_MXFP8_GROUPED=1`).
+- Why: the MoE down projection of NVFP4-HQ is Q8_0 (25 layers) or Q6_K (15 layers) and runs as MMQ: about 3.3 ms per layer at 4,096 tokens, 125 ms per ubatch. ncu shows it latency bound: 16.7% occupancy (255 registers, 58 KB shared memory), 78% of cycles with no eligible warp, and 53% excess sectors from the 16-bit loads of the 34-byte Q8_0 blocks.
+- What it does: with `GGML_CUDA_MXFP8_GROUPED=1`, an unfused MUL_MAT_ID whose weight type converts to BF16 runs through the CUTLASS grouped GEMM of section 11 as MXFP8 x MXFP8 (E4M3, one power-of-two scale per 32 values along K). The grouped code is templated on the format. The weights are converted once through BF16, 16 experts at a time, and kept (about 10.7 GB for the down experts of this model); each activation row is quantized by one warp. K must be a multiple of 256.
+- On its own it does not help: the GEMM takes 1.68 ms per layer, but scattering its rows to the MUL_MAT_ID result costs 1.33 ms. Section 17 removes the scatter.
+- Test: `test-backend-ops -o MUL_MAT_ID_BLOCK_SCALES`, Q8_0 and Q6_K weights with a power-of-two magnitude per block and distinct experts per token. With the env set, a weight scale code off by one fails all 4 cases (NMSE 0.25).
+- Hardware scope: Blackwell (SM120/SM121), built with `GGML_CUDA_NVFP4_GROUPED=ON`. Correctness and KLD were also checked on an RTX PRO 6000 (sm_120, built for `120a-real`; mean KLD 0.0761 with sections 15 to 17); performance only on GB10.
+
+## 17. MoE weighted reduction fused into the grouped GEMM
+
+- Commit: `ggml-cuda : grouped MXFP8 GEMM for the other expert weight types (opt-in)` (Clawma), one commit with section 16: the grouped GEMM alone did not help.
+- Status: on whenever section 16 runs; deployed in clawma-0.3.
+- Why: the grouped GEMM writes its rows in expert order. The epilogue scattered them to `[N, n_used, n_tokens]` (1.33 ms per down layer) and the weighted reduction read them back (0.73 ms), both bandwidth bound.
+- What it does: when a MUL_MAT_ID on the grouped path is followed by the weighted reduction (`experts * weights`, or `(experts * expert_scale) * weights`, summed over the slots), one kernel reads the GEMM rows through the inverse of the row assignment and writes the token sums (0.73 ms). The MUL_MAT_ID result is never written. The output may share memory with the expert ids, which are only read before the GEMM; without that, the memory range check rejected 29 of the 39 down layers.
+- Test: `MUL_MAT_ID_BLOCK_SCALES` with `reduce` 1 and 2. Doubling the sums without an expert scale and dropping the expert scale fails both (NMSE 0.25 and 185); `MOE_DOWN_SUM` (79) and `MOE_REDUCE` (8) pass with the grouped paths on.
+- Performance, NVFP4-HQ, sections 16 and 17 on top of 15:
+  - `llama-bench`, two interleaved rounds: 8k prefill 4,847 / 4,870 -> 5,177 / 5,180 tok/s (+6.6%), 4k 4,962 / 4,982 -> 5,349 / 5,313 (+7.2%), decode unchanged.
+  - Server, back to back: cold 8k prefill 3,913 -> 4,152 tok/s (+6.1%), 58% of HyperFlare 0.7.9; AgentPerf single end to end 83.3 -> 84.7 tok/s; SpeedBench C=1 108.2 -> 108.6 per user.
+  - nsys at 4,096 tokens: the down projection takes 1.68 ms (GEMM) + 0.73 ms (reduction) + 0.25 ms (activation quantize) per layer, against 3.3 ms (MMQ) + 0.73 ms before.
+- Accuracy: wikitext-2, 12 x 2,048 tokens against the BF16 reference: mean KLD 0.0755 -> 0.0781, same top token 89.47% -> 89.13%, PPL ratio 1.0014 -> 1.0076.
+
+## 18. Loads of the fused MoE reduction in flight together
+
+- Commit: `ggml-cuda : load the expert rows of the fused MoE reduction together` (Clawma), kept on branch `rel03-with-kred` of the working tree, not in clawma-0.3.
+- Status: not carried. Deployed for a few hours on 2026-12-23, then dropped after the A/B below showed no end-to-end gain.
+- What it does: the reduction kernel of section 17 loads the GEMM rows of up to 8 slots before it sums them, instead of loading and adding one slot at a time. The sum keeps the same order, so the results do not change.
+- Test: `MUL_MAT_ID_BLOCK_SCALES`, `MOE_DOWN_SUM` and `MOE_REDUCE` pass. Zeroing the last slot's rows fails the 4 reduce cases with 8 slots (NMSE 0.08 to 0.16).
+- Performance, NVFP4-HQ with dense and grouped MXFP8:
+  - ncu on GB10: 0.96 -> 0.68 ms per call.
+  - `llama-bench`, two interleaved rounds: 4k prefill 5,313 / 5,320 -> 5,301 / 5,329 tok/s, 8k 5,176 / 5,172 -> 5,183 / 5,184 (within noise).
+  - Against the clawma-0.3 code with only this commit reverted, 4 interleaved rounds: 4k 5,503 (reverted) vs 5,499 tok/s (with it), 8k 5,352 vs 5,352. About 11 ms per 4,096-token ubatch was expected; it does not show.
+- Accuracy: unchanged (same summation order).
+
+## 19. Conv state fused with BF16 activations
+
+- Commits: `tests : cover the BF16 conv state + ssm_conv + silu graph` and `ggml-cuda : fuse the conv state with BF16 activations` (Clawma).
+- Status: always on.
+- Why: the conv-state fusion (cast, concat, the transposing CONT of the rollback graph, the state store, `ssm_conv` and SILU in one kernel) required every tensor to be F32, so with `--act-type bf16` it never fired.
+- What it does: both graph builders fuse with BF16 activations, the plain one and the replay one that the server uses whenever MTP drafting is on. The fused result is bit-exact with the unfused graph.
+- Test: `test-backend-ops -o SSM_CONV_STATE` 50/50, including BF16 cases for both builders and 10 exact-store cases. Reading a wrong channel in the BF16 kernel, or skipping the BF16 rounding of the window, fails the BF16 cases.
+- Performance, NVFP4-HQ with dense and grouped MXFP8, against section 18:
+  - `llama-bench`, two interleaved rounds: 4k prefill 5,314 / 5,340 -> 5,509 / 5,494 tok/s, 8k 5,192 / 5,179 -> 5,345 / 5,346 (+3.0% to +3.7%).
+  - Server, back to back: cold 8k prefill 4,078 -> 4,359 tok/s (+6.9%), 61% of HyperFlare 0.7.9; SpeedBench C=1 107.2 -> 108.4 per user; AgentPerf single end to end 80.7 -> 84.9 (the baseline arm ran low; treat as noise).
+  - The server gains more than `llama-bench` because, with MTP on, it uses the replay builder, whose unfused form also ran a transposing CONT ([1](#1-ragged-ubatches-for-gdn-hybrid-models)).
+- Accuracy: unchanged (bit-exact).
 
 ## Already in upstream master at the base
 
@@ -240,12 +371,6 @@ Patches proposed for the tree but not in it. Each stays here until it is applied
 - Result: without checkpoints the hybrid model cannot reuse any prefix, so every turn re-prefills its whole prompt: 13.5 times the prefill work, TTFT 9 times longer and end-to-end throughput down 64%. Decode is unaffected. The host cache copies cost nothing visible next to that.
 - Decision: keep the defaults.
 
-### C4. hc_mix without the normed-stream write
-
-- Why: after sections 7 and 8 the fused norm still writes the normed streams `xn` (67 MB per 4,096-token ubatch, as large as the residual), and their only reader is the kernel of section 8; the down/inject matmul takes the q8_1 rows the norm writes. The fused norm runs at about 280 GB/s, so dropping that write would save about 0.25 ms per call, about 20 ms per ubatch (about 1.8% of prefill).
-- How: the norm writes the per-token, per-stream rstd instead of `xn`, and the kernel of section 8 reads the residual, rstd and the norm weight. The internal native Qwen4 engine does the same (its rstd pass writes the normed input only for the GEMM that needs it).
-- Risk: it links two fusion sites, so the norm may skip `xn` only when the section 8 kernel will run for every reader; any fallback path would read a stale `xn`.
-
 ### C5. MoE expert matmuls: one weight pass per expert
 
 The expert matmuls are about 30% of Recipe B prefill and the largest remaining gap to HyperFlare. The measurements below use `test-backend-ops perf`, with the prefill shapes added to the perf cases in a scratch tree: 4,096 tokens, 256 experts, top 8, BF16 activations, gate/up `[2048 -> 1024]`, down `[512 -> 2048]`.
@@ -271,7 +396,7 @@ The expert matmuls are about 30% of Recipe B prefill and the largest remaining g
   - A tile wider than 128 split across two blocks that share the unpacked weights through a cluster (sm_12x has thread block clusters).
   - A persistent kernel that keeps an expert's unpacked weight slice in shared memory and loops over its tokens.
   - Shrinking the per-block weight cost with weights stored ready for the kernel (a reordered layout, as decode-oriented engines do).
-- **Not yet done:** none of these is written yet. Real routing is skewed (a few experts get many times the mean), which favors the persistent form.
+- **Not yet done:** none of these is written yet. Real routing is skewed (a few experts get many times the mean), which favors the persistent form. For NVFP4-HQ, sections 11 and 16 move the experts off MMQ to grouped GEMMs instead.
 
 ### Measured on Recipe B
 
@@ -304,4 +429,4 @@ Full list with numbers in [DEADENDS.md](DEADENDS.md). The main ones:
 
 ## How the numbers were measured
 
-DGX Spark GB10 (sm_121a, 121 GB unified memory, CUDA 13.0), Qwen4-35B-A3B UD-Q4_K_XL target with the MTP head (Q4_K) as draft, `--spec-draft-n-max 3`, default sampling, one GPU job at a time, single runs (run-to-run noise 1 to 4%). Tools and settings are in [TOOLS.md](TOOLS.md); accuracy is wikitext-2 perplexity and KL divergence (`clawma/bench/run_accuracy.sh`).
+DGX Spark GB10 (sm_121a, 121 GB unified memory, CUDA 13.0), Qwen4-35B-A3B UD-Q4_K_XL target (NVFP4-HQ where a section says so, as for sections 11 to 19) with the MTP head (Q4_K) as draft, `--spec-draft-n-max 3`, default sampling, one GPU job at a time, single runs (run-to-run noise 1 to 4%). Tools and settings are in [TOOLS.md](TOOLS.md); accuracy is wikitext-2 perplexity and KL divergence (`clawma/bench/run_accuracy.sh`).

@@ -2,6 +2,7 @@
 
 ## Table of Contents
 
+- [Unreleased](#unreleased)
 - [clawma-0.2 (2026-12-23)](#clawma-02-2026-12-23)
   - [Highlights](#highlights)
   - [Changes since clawma-0.1](#changes-since-clawma-01)
@@ -11,6 +12,18 @@
   - [Hardware scope](#hardware-scope)
   - [Known issues and open items](#known-issues-and-open-items)
 - [clawma-0.1 (2026-12-22)](#clawma-01-2026-12-22)
+
+## Unreleased
+
+On top of clawma-0.2, on the `clawma-0.1` branch:
+
+- Overlapped loads in the fused hc_up matmul ([PATCHES.md 12](PATCHES.md#12-overlapped-loads-in-the-fused-hc_up-matmul)): the kernel is 14% faster.
+- Optional cache of the converted dense weights of the cuBLAS path, `GGML_CUDA_DENSE_WEIGHT_CACHE=1` ([PATCHES.md 13](PATCHES.md#13-cache-of-the-converted-weights-of-the-cublas-path)), about 6 GB of memory.
+- Together: cold 8k server prefill 3,524 -> 3,647 tok/s (+3.5%), 51% of HyperFlare 0.7.9; decode and accuracy unchanged.
+- Single-pass hyper-connection step ([PATCHES.md 14](PATCHES.md#14-single-pass-hyper-connection-step)): the normed streams are never written. Cold 8k server prefill 3,655 -> 3,771 tok/s (+3.2%), 52% of HyperFlare 0.7.9; decode unchanged; mean KLD against BF16 0.0636 -> 0.0644, within its error.
+- The section 13 cache keys entries by the converted type, so F16 and BF16 copies of one weight cannot collide.
+- Opt-in MXFP8 dense matmuls, `GGML_CUDA_DENSE_MXFP8=1` ([PATCHES.md 15](PATCHES.md#15-mxfp8-dense-matmuls-opt-in)): cold 8k server prefill 3,759 -> 3,926 tok/s (+4.4%), 55% of HyperFlare 0.7.9; mean KLD against BF16 0.0644 -> 0.0755. Deployed on 2026-12-23; the AA battery is still to be run with it.
+- Opt-in grouped MXFP8 GEMM for the Q8_0 and Q6_K experts, `GGML_CUDA_MXFP8_GROUPED=1`, with the MoE weighted reduction read straight from its rows ([PATCHES.md 16](PATCHES.md#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in) and [17](PATCHES.md#17-moe-weighted-reduction-fused-into-the-grouped-gemm)): cold 8k server prefill 3,913 -> 4,152 tok/s (+6.1%), 58% of HyperFlare 0.7.9; mean KLD against BF16 0.0755 -> 0.0781.
 
 ## clawma-0.2 (2026-12-23)
 

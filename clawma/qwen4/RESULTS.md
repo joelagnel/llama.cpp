@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B results: clawma-0.1, upstream llama.cpp and HyperFlare
 
-DGX Spark (GB10, sm_121a, 121 GB unified memory, CUDA 13.0). Measured 2026-12-21 to 2026-12-22. Single runs with default sampling, except [Sampling and probabilistic drafts](#sampling-and-probabilistic-drafts); run-to-run noise is 1 to 4%.
+DGX Spark (GB10, sm_121a, 121 GB unified memory, CUDA 13.0). Measured 2026-12-21 to 2026-12-22. Single runs with default sampling, except [Sampling and probabilistic drafts](#sampling-and-probabilistic-drafts); run-to-run noise is 1 to 4%. The tables are for clawma-0.1 unless a row says otherwise. Later builds: the cold prefill of each step in [RECIPES.md](../RECIPES.md#cold-prefill), clawma-0.3 in [RELEASE.md](../RELEASE.md#clawma-03-2026-12-23).
 
 ## Table of Contents
 
@@ -172,7 +172,7 @@ Single runs, with run-to-run noise of 1 to 4%. The leave-one-out gains add up to
 
 ## Where prefill time goes (Recipe B)
 
-Nsight capture with NVTX per graph node (`GGML_CUDA_NVTX=1 GGML_CUDA_DISABLE_GRAPHS=1`), `llama-bench -p 8192 -b 4096 -ub 4096 -at bf16`, warm repetition: 0.276 ms of GPU time per prompt token (3,622 tok/s), GPU 100% busy. HyperFlare is about 0.141 ms per token; its split below comes from an older capture by kernel-name patterns and is approximate.
+Nsight capture with NVTX per graph node (`GGML_CUDA_NVTX=1 GGML_CUDA_DISABLE_GRAPHS=1`), `llama-bench -p 8192 -b 4096 -ub 4096 -at bf16`, warm repetition: 0.276 ms of GPU time per prompt token (3,622 tok/s), GPU 100% busy. Q4_K_XL, clawma-0.1 build: the capture predates [PATCHES.md](../PATCHES.md) sections 7 to 19. HyperFlare is about 0.141 ms per token; its split below comes from an older capture by kernel-name patterns and is approximate.
 
 | Area | Clawma, ms per token | Share | HyperFlare, ms per token |
 |---|---|---|---|
@@ -215,6 +215,8 @@ Weights and activation precision, measured on 2026-12-23 with the build of [PATC
 - **Decode:** the NVIDIA file decodes at 37 tok/s because its dense layers are BF16. HQ, whose dense layers are Q8_0, decodes at 58.
 - **Earlier CUTLASS run:** the CUTLASS grouped NVFP4 GEMM's KLD of 0.073 ([DEADENDS.md](../DEADENDS.md)) matches the FP4 activations, not a kernel defect.
 
+Later builds on NVFP4-HQ, same reference: 0.0636 for clawma-0.2, 0.0644 with the single-pass hyper-connection step, 0.0755 with MXFP8 dense matmuls and 0.0781 with the grouped MXFP8 experts, the clawma-0.3 configuration (0.0761 on an RTX PRO 6000). Details in [RELEASE.md](../RELEASE.md#accuracy).
+
 The Q8_0 row was scored offline from saved logits (`score_topk.py`). That scorer reads the 16-bit quantized logits in the file, so only its ratios are used. HyperFlare FP4-Local cannot be scored this way: llama.cpp cannot load that checkpoint, and an export of its core with prompt log-probabilities failed in the recipe code. Its KL divergence against BF16 comes from AA Stage 0 below.
 
 ## AA Deployment Accuracy Battery
@@ -226,22 +228,24 @@ Stage 0 (KL divergence on 96 positions of real coding trajectories):
 | Configuration | KL all, raw / net of BF16 repeat floor | KL p95, net | Same top token | Status |
 |---|---|---|---|---|
 | Clawma Q4_K_XL (MTP Q4_K, 3 drafts) | 0.0315 / 0.0234 | 0.101 | 90.6% (100% on 28 high-confidence positions) | GREEN |
+| Clawma NVFP4-HQ, clawma-0.2 | not listed / 0.037 | | | GREEN |
+| Clawma NVFP4-HQ, clawma-0.3 configuration (Recipe B as deployed, RTX PRO 6000) | 0.0453 / 0.0371 | 0.154 | 92.7% (100% on 28 high-confidence positions) | GREEN |
 | HyperFlare FP4-Local | pending | | | |
 | llama.cpp BF16 | pending | | | |
 
 Stage 1 (standard profile, HLE pending), against the native BF16 reference:
 
-| Part | Clawma Q4_K_XL | BF16 reference | Status |
-|---|---|---|---|
-| IFBench (60 x 2) | 41.7% (50/120) | 48.3% | GREEN (z = -1.62; yellow at -1.80) |
-| BFCL single turn (25) | 96% (24/25) | 98.5% | GREEN |
-| AA-Omniscience Public (150) | accuracy 12.7%, hallucination 13.7%, attempt rate 27% | hallucination 13.1% | GREEN |
-| Terminal-Bench 2.1 (8) | 7/8, coding token ratio 1.00 | | GREEN |
-| Verbosity (output tokens vs BF16) | 0.86x | gates at 0.50x and 1.20x | GREEN |
-| Validity (failed requests) | 0% | | GREEN |
-| Overall | | | **GREEN** |
+| Part | Clawma Q4_K_XL | Clawma NVFP4-HQ, clawma-0.3 configuration | BF16 reference | Status (both) |
+|---|---|---|---|---|
+| IFBench (60 x 2) | 41.7% (50/120) | 45.8% (55/120) | 48.3% | GREEN (z = -1.62 and -0.59; yellow at -1.80) |
+| BFCL single turn (25) | 96% (24/25) | 96% (24/25) | 98.5% | GREEN |
+| AA-Omniscience Public (150) | accuracy 12.7%, hallucination 13.7%, attempt rate 27% | accuracy 13.3%, hallucination 11.5%, attempt rate 24% | hallucination 13.1% | GREEN |
+| Terminal-Bench 2.1 (8) | 7/8, coding token ratio 1.00 | 8/8, coding token ratio 0.83 | | GREEN |
+| Verbosity (output tokens vs BF16) | 0.86x | 0.82x | gates at 0.50x and 1.20x | GREEN |
+| Validity (failed requests) | 0% | 0% (303/303 completed) | | GREEN |
+| Overall | | | | **GREEN** |
 
-HyperFlare FP4-Local and llama.cpp BF16 are queued.
+The clawma-0.3 configuration (NVFP4-HQ, Recipe B with all five variables, same flags as the Spark service) was run on an RTX PRO 6000 (sm_120), whose wikitext-2 KLD (0.0761) matches the Spark's (0.0781). HyperFlare FP4-Local and llama.cpp BF16 are queued.
 
 ## Draft model study
 

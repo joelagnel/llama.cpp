@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B checkpoints
 
-Every Qwen4-35B-A3B checkpoint used, measured or considered for clawma-0.1: the original safetensors, the ModelOpt and other NVFP4 releases, and the GGUFs. Sizes and dates are from the Hugging Face API on 2026-12-22. All repositories listed are Apache-2.0.
+Every Qwen4-35B-A3B checkpoint used, measured or considered for clawma-0.1 to clawma-0.3: the original safetensors, the ModelOpt and other NVFP4 releases, and the GGUFs. Sizes and dates are from the Hugging Face API on 2026-12-22. All repositories listed are Apache-2.0.
 
 ## Table of Contents
 
@@ -38,7 +38,7 @@ From [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-G
 
 | File | Size | Use here |
 |---|---|---|
-| `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | 33.7 GiB | Default target, Recipe B. All benchmark numbers unless marked. |
+| `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | 33.7 GiB | Most accurate target (Recipe B on Q4_K_XL). The target of every benchmark number before NVFP4-HQ, unless marked. |
 | `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf` | 32.7 GiB | Accuracy comparison only. |
 | `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf` | 29.8 GiB | Accuracy comparison only. |
 | `Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | 55.9 GiB | Reference for KL divergence. |
@@ -59,7 +59,13 @@ From the `MTP/` folder of [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/un
 
 ### NVFP4 GGUFs
 
-No official NVFP4 GGUF exists. Community conversions of NVIDIA's ModelOpt checkpoint (not downloaded or measured here):
+No official NVFP4 GGUF exists. The community GGUF that Recipe B runs since clawma-0.2:
+
+| Repository | File | Size | Use here |
+|---|---|---|---|
+| [michaelw9999/Qwen4-35B-A3B-NVFP4-GGUF](https://huggingface.co/michaelw9999/Qwen4-35B-A3B-NVFP4-GGUF) | `Qwen4-35B-A3B-NVFP4-HQ.gguf` (`hf download michaelw9999/Qwen4-35B-A3B-NVFP4-GGUF Qwen4-35B-A3B-NVFP4-HQ.gguf`) | 35.4 GiB (37,962,053,024 bytes) | Recipe B target, deployed. NVFP4 expert gate/up weights, Q8_0 or Q6_K expert down and dense weights. Accuracy against BF16 in [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2). |
+
+Community conversions of NVIDIA's ModelOpt checkpoint (not downloaded or measured here):
 
 | Repository | File | Size | Updated |
 |---|---|---|---|
@@ -91,12 +97,13 @@ wikitext-2 test, 12 x 2,048 tokens, against the Q8_0 reference, stock llama.cpp,
 | NVFP4 (nvidia, converted) | 41.3 GiB | 0.0870 | 88.2% | +1.5% +/- 0.5% |
 | NVFP4 experts + Q4_K dense | 38.0 GiB | 0.1010 | 87.4% | |
 
-The reference is Q8_0, not BF16, and the text is one English corpus; see [RECIPES.md](RECIPES.md) for what this does and does not show.
+The reference is Q8_0, not BF16, and the text is one English corpus; see [RECIPES.md](RECIPES.md#accuracy) for what this does and does not show. NVFP4-HQ was measured later, against BF16 only: mean KLD 0.0660 in the first weights comparison, 0.0781 with the clawma-0.3 configuration ([qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2), [RELEASE.md](RELEASE.md#accuracy)).
 
 ## Which file each engine used
 
 | Engine | Target | Draft |
 |---|---|---|
 | llama.cpp (upstream, day 0, clawma-0.1) | `UD-Q4_K_XL` (Recipe B); `NVFP4-nvidia` GGUF (Recipe A) | `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` |
+| clawma-0.2, clawma-0.3 | `Qwen4-35B-A3B-NVFP4-HQ.gguf` (Recipe B); `UD-Q4_K_XL` for the most accurate setup | `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` |
 | HyperFlare | core exported from local-inference-lab/Qwen4-35B-A3B-NVFP4 | built-in MTP (up to 5 drafts); Tether recipe: Avifenesh/Qwen4-35B-A3B-Tether |
 | vLLM (reference runs) | an NVFP4 safetensors checkpoint | MTP |
