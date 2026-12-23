@@ -688,6 +688,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, false, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, true, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 65, 1, 2, false, 4, false, GGML_TYPE_BF16));
+    // BF16 Qwen4-35B-A3B prefill (16 k heads, 32 v heads): one seq, a partial last chunk, two seqs
+    for (int64_t n_seqs : { 1, 2 }) {
+        for (int64_t n : { 1024, 1037 }) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, false, false, false, false, false, /*g_min=*/-0.05f, GGML_TYPE_BF16));
+        }
+    }
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));
@@ -859,6 +865,8 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 3));
     }
+    // Qwen4-35B-A3B prefill ubatch with BF16 q, k and v
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 4096, 1, 2, false, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 4096, 1));
