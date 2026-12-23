@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "dsv4-hc.cuh"
 #include "mma.cuh"
 
@@ -372,7 +373,7 @@ static constexpr int HC_UP_ROWS    = DSV4_HC*HC_UP_E;
 static constexpr int HC_UP_WARPS   = 8;
 static constexpr int HC_UP_THREADS = HC_UP_WARPS*WARP_SIZE;
 
-static __global__ void __launch_bounds__(HC_UP_THREADS, 1) dsv4_hc_up_pre_q8_0_bf16(
+static __global__ void __launch_bounds__(HC_UP_THREADS, 2) dsv4_hc_up_pre_q8_0_bf16(
         const block_q8_0 * __restrict__ w,  const nv_bfloat16 * __restrict__ lo, const nv_bfloat16 * __restrict__ xn,
         nv_bfloat16 * __restrict__ dst, const int n_embd, const int n_k, const int n_tokens,
         const int64_t sw1, const int64_t slo1, const int64_t sxn1, const int64_t sxn2, const int64_t sd1, const float scale) {
@@ -406,7 +407,8 @@ static __global__ void __launch_bounds__(HC_UP_THREADS, 1) dsv4_hc_up_pre_q8_0_b
 
     ggml_cuda_pdl_sync();
 
-    // x_s: the streams of the block, one 64-byte row per token and stream
+    // x_s: the streams of the block, one 64-byte row per token and stream, copied asynchronously:
+    // only the epilogue reads them, so the copy overlaps the matmul
     for (int i = tid; i < HC_UP_TOK*DSV4_HC; i += HC_UP_THREADS) {
         const int t = i / DSV4_HC;
         const int s = i % DSV4_HC;
@@ -414,48 +416,67 @@ static __global__ void __launch_bounds__(HC_UP_THREADS, 1) dsv4_hc_up_pre_q8_0_b
             const int4 * src = (const int4 *) (xn + e0 + s*sxn1 + (int64_t) (t0 + t)*sxn2);
 #pragma unroll
             for (int j = 0; j < HC_UP_E*2/16; ++j) {
-                ((int4 *) x_s[t][s])[j] = src[j];
+                cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&x_s[t][s][j*8]), src + j);
             }
         }
     }
 
+    // A: each thread dequantizes half a q8_0 block of one row; B: each thread copies 8 values of lo for one token.
+    // The loads of the next K block are issued before the mma of the current one.
+    const int r_a = tid / 2;
+    const int h_a = tid % 2;
+    const int t_b = tid / 4;
+    const int p_b = tid % 4;
+    const block_q8_0 * w_a = w + ((int64_t) (r_a / HC_UP_E)*n_embd + e0 + r_a % HC_UP_E)*sw1;
+    const nv_bfloat16 * lo_b = lo + (int64_t) (t0 + t_b)*slo1 + p_b*8;
+    const bool b_valid = t0 + t_b < n_tokens;
+
+    half  d_n;
+    char2 q_n[QK8_0/4];
+    int4  v_n = make_int4(0, 0, 0, 0);
+    auto load_next = [&](const int kb) {
+        d_n = w_a[kb].d;
+#pragma unroll
+        for (int j = 0; j < QK8_0/4; ++j) {
+            q_n[j] = ((const char2 *) w_a[kb].qs)[h_a*(QK8_0/4) + j];
+        }
+        if (b_valid) {
+            v_n = *(const int4 *) (lo_b + kb*QK8_0);
+        }
+    };
+    load_next(0);
+
     for (int kb = 0; kb < n_k/QK8_0; ++kb) {
         {
-            // A: each thread dequantizes half a q8_0 block of one row
-            const int r = tid / 2;
-            const int h = tid % 2;
-            const block_q8_0 * b = w + ((int64_t) (r / HC_UP_E)*n_embd + e0 + r % HC_UP_E)*sw1 + kb;
-            const float d = __half2float(b->d);
-            const char2 * q = (const char2 *) b->qs + h*(QK8_0/4);
+            // two 16-byte stores per thread instead of eight 4-byte ones
+            const float d = __half2float(d_n);
+            nv_bfloat162 a_n[QK8_0/4];
 #pragma unroll
             for (int j = 0; j < QK8_0/4; ++j) {
-                const char2 v = q[j];
-                a_s[r][h*(QK8_0/4) + j] = __floats2bfloat162_rn(d*v.x, d*v.y);
+                a_n[j] = __floats2bfloat162_rn(d*q_n[j].x, d*q_n[j].y);
             }
-        }
-        {
-            // B: each thread copies 8 values of lo for one token
-            const int t = tid / 4;
-            const int p = tid % 4;
-            int4 v = make_int4(0, 0, 0, 0);
-            if (t0 + t < n_tokens) {
-                v = *(const int4 *) (lo + (int64_t) (t0 + t)*slo1 + kb*QK8_0 + p*8);
+#pragma unroll
+            for (int j = 0; j < QK8_0/16; ++j) {
+                ((int4 *) &a_s[r_a][h_a*(QK8_0/4)])[j] = ((const int4 *) a_n)[j];
             }
-            *(int4 *) &b_s[t][p*4] = v;
+            *(int4 *) &b_s[t_b][p_b*4] = v_n;
         }
         __syncthreads();
+        if (kb + 1 < n_k/QK8_0) {
+            load_next(kb + 1);
+        }
 
 #pragma unroll
         for (int kk = 0; kk < QK8_0/16; ++kk) {
             tile_B b[ntiles];
 #pragma unroll
             for (int n = 0; n < ntiles; ++n) {
-                load_generic(b[n], &b_s[t_w + n*tile_B::I][kk*tile_B::J], stride);
+                load_ldmatrix(b[n], &b_s[t_w + n*tile_B::I][kk*tile_B::J], stride);
             }
 #pragma unroll
             for (int s = 0; s < DSV4_HC; ++s) {
                 tile_A a;
-                load_generic(a, &a_s[s*HC_UP_E + e_w][kk*tile_A::J], stride);
+                load_ldmatrix(a, &a_s[s*HC_UP_E + e_w][kk*tile_A::J], stride);
 #pragma unroll
                 for (int n = 0; n < ntiles; ++n) {
                     mma(c[s][n], a, b[n]);
@@ -464,6 +485,9 @@ static __global__ void __launch_bounds__(HC_UP_THREADS, 1) dsv4_hc_up_pre_q8_0_b
         }
         __syncthreads();
     }
+
+    cp_async_wait_all();
+    __syncthreads();
 
     // gated streams in the order of dsv4_hc_pre, which reads the BF16 gate of the matmul
 #pragma unroll
