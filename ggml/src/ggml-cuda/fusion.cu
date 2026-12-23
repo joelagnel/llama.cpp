@@ -1224,6 +1224,33 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // the same hc_post, then the RMS_NORM -> MUL of the next hc_mix reading its output (qwen4exp)
+    std::initializer_list<enum ggml_op> hc_post_norm_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+    if (is_equal(hc_post_norm_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * hc_post   = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * rms_norm  = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * mul       = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * mul_src   = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+        // an identity hc_post (no comb) whose inputs and the norm all have one type, and an F32 norm weight
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}, {3, 0, 2}}) &&
+            (mul->src[0] == rms_norm || mul->src[1] == rms_norm) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out) &&
+            hc_post->src[3] == nullptr &&
+            sigmoid->src[0]->type == hc_post->type && hc_post->src[0]->type == hc_post->type && hc_post->src[1]->type == hc_post->type &&
+            rms_norm->type == hc_post->type && mul->type == hc_post->type &&
+            mul_src->type == GGML_TYPE_F32 && ggml_can_repeat(mul_src, rms_norm)) {
+            int out_nodes[] = { node_idx + 2, node_idx + 4 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 2);
+        }
+        return false;
+    }
+
     // scale_out*sigmoid(post) as the hc_post weights (qwen4exp hc_combine when inject was already scaled in hc_mix)
     std::initializer_list<enum ggml_op> hc_post_gate_ops_3 = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -2580,6 +2607,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    // falls back to the hc_post fusion below when the rows cannot take the fused path
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) &&
+        ggml_cuda_op_dsv4_hc_post_rms_norm_fused(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 4])) {
+        return 4;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
@@ -2633,6 +2666,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep the inputs of the fused hc_post + RMS_NORM -> MUL alive until the MUL so that its outputs cannot alias them.
+        if (i + 4 < cgraph->n_nodes && ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 }) &&
+                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}, {3, 0, 2}})) {
+            // only what the kernel reads: the block output, the residual and the post weights; the norm output is not written
+            ggml_tensor * hc_post = cgraph->nodes[i + 2];
+            for (ggml_tensor * t : { hc_post->src[0], hc_post->src[1], cgraph->nodes[i]->src[0] }) {
+                params->add_alloc_dep(params->user_data, t, cgraph->nodes[i + 4]);
+            }
+            i += 4;
+            continue;
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

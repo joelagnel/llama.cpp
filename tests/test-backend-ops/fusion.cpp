@@ -1663,6 +1663,62 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+// qwen4exp hc_combine and the next hc_mix norm: 2*sigmoid(inject) -> HC_POST -> RMS_NORM -> MUL, both HC_POST and MUL read later
+struct test_dsv4_hc_post_norm : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_tokens;
+
+    test_dsv4_hc_post_norm(ggml_type type = GGML_TYPE_F32, int64_t n_embd = 96, int64_t n_tokens = 7)
+        : type(type), n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        // with BF16 the CPU rounds the gate chain after each op, a fused kernel keeps it in F32
+        return type == GGML_TYPE_BF16 ? 1e-4 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc = 4;
+        constexpr int64_t n_lo = 32;
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
+        ggml_tensor * blk      = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
+        ggml_tensor * lo_inj   = ggml_new_tensor_2d(ctx, type, n_lo + n_hc, n_tokens);
+        ggml_tensor * inject   = ggml_view_2d(ctx, lo_inj, n_hc, n_tokens, lo_inj->nb[1], ggml_row_size(type, n_lo));
+
+        ggml_tensor * res = ggml_dsv4_hc_post(ctx, blk, residual, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), nullptr);
+
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
+        ggml_tensor * xn     = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+
+        // the hc_down/hc_inject matmul reads the norm output, as the q8_1 rows written with it
+        ggml_tensor * w_down  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_hc * n_embd, n_lo + n_hc);
+        ggml_tensor * lo_inj2 = ggml_mul_mat(ctx, w_down, ggml_reshape_2d(ctx, xn, n_hc * n_embd, n_tokens));
+        if (type != GGML_TYPE_F32) {
+            lo_inj2 = ggml_cast(ctx, lo_inj2, type);
+        }
+        ggml_tensor * inject2 = ggml_view_2d(ctx, lo_inj2, n_hc, n_tokens, lo_inj2->nb[1], ggml_row_size(type, n_lo));
+
+        ggml_tensor * gate  = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, xn, gate, 1.0f / (float) n_hc);
+
+        ggml_tensor * out = ggml_dsv4_hc_post(ctx, mixed, res, ggml_scale(ctx, ggml_sigmoid(ctx, inject2), 2.0f), nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -4284,6 +4340,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (int64_t n_embd : { 96, 200, 2048 }) {
+            for (int64_t n_tokens : { 1, 7, 64 }) {
+                test_cases.emplace_back(new test_dsv4_hc_post_norm(type, n_embd, n_tokens));
+            }
         }
     }
 
