@@ -970,7 +970,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     const int64_t * row_indices     = nullptr;
     int             set_rows_stride = 0;
 
-    // out is the SET_ROWS or the CPY that takes the rope result, it is written instead of rope
+    // out is the SET_ROWS or the CPY that takes the rope result, or the PAD of that CPY, it is written instead of rope
     if (out != nullptr) {
         dst_d    = out->data;
         dst_type = out->type;
@@ -1051,5 +1051,11 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         launch((const nv_bfloat16 *) x->data, (nv_bfloat16 *) dst_d);
     } else {
         GGML_ABORT("fatal error");
+    }
+
+    // the rows that the PAD appends after the copy are zero
+    if (out != nullptr && out->op == GGML_OP_PAD && ggml_nbytes(out) > ggml_nbytes(out->src[0])) {
+        const size_t n_copy = ggml_nbytes(out->src[0]);
+        CUDA_CHECK(cudaMemsetAsync((char *) out->data + n_copy, 0, ggml_nbytes(out) - n_copy, stream));
     }
 }

@@ -1289,6 +1289,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
     }
 
+    const int64_t n_tokens = q_cur->ne[2];
+
+    // pad the queries to whole groups, the padding rows see no cells and are dropped
+    // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
+    // where a view of q in place of the pad would let q's memory be reused before the attention reads it
+    // the pad is built here, next to the cast, so that the backend can write the cast into it
+    if (sel_rows) {
+        q_cur = ggml_pad(ctx0, q_cur, 0, 0, sel->ne[1] - n_tokens, 0);
+        cb(q_cur, "q_qsa", il);
+    }
+
     if (inp->self_v_rot[il]) {
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
     }
@@ -1324,17 +1335,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
-        const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
-        const int64_t n_tokens = q->ne[2];
+        const int64_t n_group = sel->ne[1]/sel_rows->ne[1];
         GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
         cb(sel, "kq_mask_qsa", il);
-
-        // pad the queries to whole groups, the padding rows see no cells and are dropped
-        // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
-        // where a view of q in place of the pad would let q's memory be reused before the attention reads it
-        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
-        cb(q, "q_qsa", il);
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);

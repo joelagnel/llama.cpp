@@ -155,6 +155,7 @@ struct test_rms_norm_mul_rope : public test_case {
     const ggml_op reused_op; // reuse RMS_NORM as the weight or MUL as the frequency factors
     const ggml_type type_cast; // the rope result is cast to this type, GGML_TYPE_COUNT = no cast
     const bool ff; // rope freq factors
+    const int64_t pad_rows; // the cast is padded by this many rows of dim 2, as the qwen4exp QSA queries; -1 = no pad
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -180,6 +181,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (ff) {
             s += "," + VAR_TO_STR(ff);
         }
+        if (pad_rows >= 0) {
+            s += "," + VAR_TO_STR(pad_rows);
+        }
         return s;
     }
 
@@ -188,10 +192,10 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
                            int n_rot = 0, const std::string & layout = "contiguous", ggml_op reused_op = GGML_OP_NONE,
-                           ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false)
+                           ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false, int64_t pad_rows = -1)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
           set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), layout(layout), reused_op(reused_op),
-          type_cast(type_cast), ff(ff) {}
+          type_cast(type_cast), ff(ff), pad_rows(pad_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -289,6 +293,10 @@ struct test_rms_norm_mul_rope : public test_case {
 
         if (type_cast != GGML_TYPE_COUNT) {
             a = ggml_cast(ctx, a, type_cast);
+        }
+
+        if (pad_rows >= 0) {
+            a = ggml_pad(ctx, a, 0, 0, pad_rows, 0);
         }
 
         if (set_rows) {
@@ -4816,6 +4824,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 0,  "contiguous", GGML_OP_NONE, GGML_TYPE_F32));
     test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 64, "contiguous", GGML_OP_NONE, GGML_TYPE_F32));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 0,  "contiguous", GGML_OP_NONE, GGML_TYPE_F16));
+    // the F32 cast padded to whole token groups, as the qwen4exp QSA queries
+    for (int64_t pad_rows : {0, 3}) {
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_BF16, 64, "contiguous", GGML_OP_NONE, GGML_TYPE_F32, false, pad_rows));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16, false, true, GGML_TYPE_BF16, 0,  "contiguous", GGML_OP_NONE, GGML_TYPE_F32, false, pad_rows));
+    }
 
     // Qwen3.5/3.6 attention: 256-wide heads, partial rotation (64 dims), q without and k with the KV cache write
     for (int mode : {GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
