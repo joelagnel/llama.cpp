@@ -3,6 +3,7 @@
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
+#include "mxfp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
@@ -577,6 +578,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (ggml_cuda_mul_mat_mxfp8(ctx, src0, src1, dst)) {
+        return false;
     }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }

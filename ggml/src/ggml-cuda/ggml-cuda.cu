@@ -3004,6 +3004,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
+    cuda_ctx->graph_compute_count++;
 
     return GGML_STATUS_SUCCESS;
 }

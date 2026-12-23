@@ -199,6 +199,9 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
+    // graph_compute calls finished on this context; data derived from a graph's tensors is valid only within one call
+    uint64_t graph_compute_count = 0;
+
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);

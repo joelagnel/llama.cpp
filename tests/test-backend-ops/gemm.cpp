@@ -460,6 +460,81 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
 };
 
 // GGML_OP_MUL_MAT_ID
+// a dense matmul of a weight tensor with many src1 columns, whose blocks of 32 values along K have power-of-two magnitudes
+// from 2^-6 to 2^6, so that block-scaled paths (CUDA GGML_CUDA_DENSE_MXFP8) are checked with a different scale per block
+struct test_mul_mat_block_scales : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int pair; // 0: one matmul, 1: a second weight times the same src1, 2: a second weight times another src1
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_BLOCK_SCALES";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, pair);
+    }
+
+    double max_nmse_err() override {
+        // E4M3 keeps 3 mantissa bits of both operands
+        return getenv("GGML_CUDA_DENSE_MXFP8") != nullptr ? 5e-3 : 5e-4;
+    }
+
+    test_mul_mat_block_scales(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 256, int64_t n = 2048, int64_t k = 512, int pair = 0)
+        : type_a(type_a), m(m), n(n), k(k), pair(pair) {}
+
+    bool use_weight_context() override { return true; }
+
+    // one graph_compute call, as the model runs, so that a block-scaled src1 can be reused by the second matmul
+    bool run_whole_graph() override { return pair != 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+
+        // as the model graphs: the matmul writes the type of the activations
+        const ggml_type prev = ggml_get_compute_type(ctx);
+        ggml_set_compute_type(ctx, GGML_TYPE_BF16);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        if (pair != 0) {
+            ggml_tensor * a2 = ggml_new_tensor_2d(ctx_weights, type_a, k, m);
+            ggml_tensor * b2 = pair == 1 ? b : ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k, n);
+            out = ggml_add(ctx, out, ggml_mul_mat(ctx, a2, b2));
+        }
+        ggml_set_compute_type(ctx, prev);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(4321);
+        std::uniform_real_distribution<float> val(-1.0f, 1.0f);
+        std::uniform_int_distribution<int> exp(-6, 6);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const int64_t ne = ggml_nelements(t);
+            std::vector<float> data(ne);
+            for (int64_t i = 0; i < ne; i += 32) {
+                const float scale = ldexpf(1.0f, exp(rng));
+                for (int64_t j = i; j < std::min(ne, i + 32); ++j) {
+                    data[j] = scale*val(rng);
+                }
+            }
+            std::vector<uint8_t> buf(ggml_nbytes(t));
+            ggml_quantize_chunk(t->type, data.data(), buf.data(), 0, ne/t->ne[0], t->ne[0], nullptr);
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        }
+    }
+};
+
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -1198,6 +1273,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 509, 2051, {1, 1}, {1, 1}));
     // f32 -> f16 convert of src1 with a launch range past INT_MAX (qwen4 PLE conv shape, n_tokens = 2048)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 2048, 4, {8192, 1}, {1, 1}));
+    for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_BF16 }) {
+        // whole and partial 128-row scale tiles of both operands, 4 and 3 scale tiles along K
+        test_cases.emplace_back(new test_mul_mat_block_scales(type_a, 256, 2048, 512));
+        test_cases.emplace_back(new test_mul_mat_block_scales(type_a, 272, 2050, 384));
+        for (int pair : { 1, 2 }) {
+            test_cases.emplace_back(new test_mul_mat_block_scales(type_a, 256, 2048, 512, pair));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 65, 13, 33, {1, 1}, {2, 1}));
