@@ -1,8 +1,9 @@
-# Patches in clawma-0.3
+# Patches in clawma-0.4
 
 ## Table of Contents
 
 - [Base](#base)
+- [Changes in clawma-0.4](#changes-in-clawma-04)
 - [Inventory](#inventory)
 - [Summary](#summary)
 - [1. Ragged ubatches for GDN hybrid models](#1-ragged-ubatches-for-gdn-hybrid-models)
@@ -35,7 +36,51 @@
 
 ## Base
 
-ggml-org/llama.cpp master `06a0bf671` (2026-12-22). Every patch below is on top of it, in this order. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups, the fixes of section 6, the CUDA changes of sections 7 to 17 and 19, and the `clawma/` directory). Tag `clawma-0.1` marks the release before the fixes, `clawma-0.2` the release with sections 1 to 11, and `clawma-0.3` the release with sections 1 to 17 and 19 (section 18 was measured and not carried).
+ggml-org/llama.cpp master `06a0bf671` (2026-12-22). The numbered sections document the changes through 0.3. The 0.4 additions are grouped below. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups, the fixes of section 6, the CUDA changes of sections 7 to 17 and 19, the changes in 0.4 and the `clawma/` directory). Tag `clawma-0.1` marks the release before the fixes, `clawma-0.2` the release with sections 1 to 11, and `clawma-0.3` the release with sections 1 to 17 and 19 (section 18 was measured and not carried).
+
+## Changes in clawma-0.4
+
+The 0.4 tag adds the queue change and nine prefill optimizations to 0.3. All timings use Qwen4-35B-A3B NVFP4-HQ on a DGX Spark with Recipe B.
+
+**Server queue.** Each MTP round yields to the queue three times. Waking a worker and waiting for it to report idle even when the queue was empty cost about 1.2 ms per round. The worker now wakes for queued work during a yield. The main thread waits only for an active callback. No flag is needed.
+
+We interleaved single-slot runs with three probabilistic drafts, four coding prompts twice per run, thinking off and a 1,024-token cap. Parentheses give the sample relative standard deviation across runs.
+
+| Build | Runs | Decode tok/s | Draft acceptance | Tokens/round | ms/round |
+|---|---:|---:|---:|---:|---:|
+| clawma-0.3 | 4 | 109.25 (3.17%) | 71.05% | 3.124 | 28.61 (1.83%) |
+| Wake on work | 4 | 116.15 (1.38%) | 73.20% | 3.187 | 27.44 (0.10%) |
+| Disable yields, diagnostic only | 3 | 114.60 (1.99%) | 71.58% | 3.138 | 27.38 (0.10%) |
+
+Waking the worker on demand reduced time per round in all four pairs (-4.1%). Higher draft acceptance also contributed to the observed +6.3% in tokens/s. The diagnostic arm lacks a fourth sample. In a separate four-pair run, disabling yields cut 28.95 to 27.41 ms. We discarded that shortcut because it prevents queue processing during compute. On the RTX PRO 6000, all three 128-token greedy completions and the draft counts matched (254 accepted out of 375). All 521 server component assertions passed. With wake on work, three requests each to `/metrics` and `/slots` returned HTTP 200 within 2 ms while a generation streamed to completion.
+
+**Prefill.** Each of the first four rows adds one CUDA change to the previous build. The next two rows check the combined gains. Subsequent rows add one optimization at a time until the final comparisons. The gated output norm builds on all four GDN changes. It fuses RMS normalization, weighting and the sigmoid gate while preserving intermediate rounding. Values are mean `llama-bench` tokens/s (sample relative standard deviation), with `-b 4096 -ub 4096 -at bf16 -fa 1 -r 2` per arm per round. RTX PRO 6000 backend tests passed 112/112 and the GDN output comparison was bit-exact.
+
+| Change | Pairs | 4,096 tokens | 8,192 tokens |
+|---|---:|---:|---:|
+| Skip zero BF16 key residuals | 4 | 5,500.0 (0.38%) to 5,535.6 (0.19%), +0.65% | 5,334.2 (0.30%) to 5,391.9 (0.09%), +1.08% |
+| Split GDN heads into three value slices when SMs would idle | 4 | 5,565.9 (0.15%) to 5,674.2 (0.22%), +1.95% | 5,393.4 (0.26%) to 5,511.6 (0.26%), +2.19% |
+| Prefetch the next chunk | 4 | 5,671.8 (0.39%) to 5,702.4 (0.42%), +0.54% | 5,517.1 (0.19%) to 5,536.9 (0.36%), +0.36% |
+| Invert the chunk matrix with half a warp per row | 4 | 5,676.7 (0.27%) to 5,699.1 (0.06%), +0.39% | 5,505.7 (0.11%) to 5,533.2 (0.27%), +0.50% |
+| Last two together vs. the three-slice kernel | 6 | 5,669.6 (0.14%) to 5,702.0 (0.29%), +0.57% | 5,512.5 (0.16%) to 5,541.6 (0.10%), +0.53% |
+| All four vs. clawma-0.3 | 6 | 5,488.6 (0.32%) to 5,724.6 (0.44%), +4.30% | 5,344.2 (0.25%) to 5,551.0 (0.20%), +3.87% |
+| Fuse the GDN gated output norm | 4 | 5,714.1 (0.24%) to 5,919.7 (0.32%), +3.60% | 5,525.6 (0.31%) to 5,720.7 (0.16%), +3.53% |
+| Fuse shared-expert sigmoid, multiply and add | 4 | 5,915.5 (0.32%) to 5,960.1 (0.24%), +0.75% | 5,713.4 (0.16%) to 5,758.3 (0.32%), +0.79% |
+| Read the BF16 attention gate in place | 4 | 5,938.8 (0.18%) to 5,999.2 (0.56%), +1.02% | 5,762.4 (0.21%) to 5,814.8 (0.19%), +0.91% |
+| Fuse BF16 RMS normalization and scaling | 4 | 5,992.3 (0.13%) to 6,038.8 (0.32%), +0.78% | 5,834.0 (0.14%) to 5,867.0 (0.37%), +0.56% |
+| Move the QSA query pad next to the cast | 4 | 6,047.6 (0.30%) to 6,044.7 (0.39%), -0.05% | 5,881.0 (0.23%) to 5,881.5 (0.24%), +0.01% |
+| Write the fused RoPE copy into the pad | 4 | 6,057.5 (0.47%) to 6,086.6 (0.28%), +0.48% | 5,856.4 (0.24%) to 5,884.8 (0.15%), +0.49% |
+| QSA padding and fusion together | 4 | 6,051.1 (0.14%) to 6,088.1 (0.22%), +0.61% | 5,867.7 (0.25%) to 5,911.0 (0.25%), +0.74% |
+| Full prefill stack vs. 0.3 | 6 | 5,497.4 (0.41%) to 6,088.3 (0.22%), +10.75% | 5,335.4 (0.18%) to 5,880.9 (1.39%), +10.22% |
+
+**How the fusions work**
+
+- The shared expert computes its sigmoid, product and sum with the routed experts in one kernel. The product rounds to the original type before addition.
+- The attention gate reads the strided BF16 projection directly. This avoids a contiguous F32 copy.
+- The GDN query and key norms now apply the scale in the same kernel, rounding to BF16 before scaling.
+- Moving the QSA query pad next to its cast has no measurable effect alone. It lets the fused RoPE kernel write straight into the padded output. The two changes ship together. The table reports both steps and an independent comparison of the complete patch against the previous build.
+
+**Accuracy.** On an RTX PRO 6000 with Recipe B, both 0.3 and 0.4 measured perplexity 6.202695, mean KLD 0.076114 and 89.386% top-token agreement against BF16 (12 chunks of 2,048 tokens, `-b 2048 -ub 2048`). Per-fusion checks at `-b 4096 -ub 4096` also kept mean KLD unchanged at 0.080131. Compare runs with matching batch settings. The combined CUDA build passed GDN (112/112), gated norm (15/15), shared expert (17/17), strided attention gate (3/3), RMS norm family (880/880, including gated norm and fused RoPE), RoPE (714/714) and padding (39/39) checks.
 
 ## Inventory
 
@@ -90,6 +135,16 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 | Hyper-connection norm alias / fused `hc_post` + norm (earlier attempt, F32 at `-ub 2048`) | none (Clawma) | Dropped; superseded by [7](#7-fused-hc_post-and-the-next-hc_mix-norm) | [Tried and not carried](#tried-and-not-carried) |
 | Adaptive MTP draft length | upstream option | Dropped | [Tried and not carried](#tried-and-not-carried) |
 | Host top-k sampling fast path | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
+| Server queue wake on work | none (Clawma) | Included in 0.4 | [Changes in clawma-0.4](#changes-in-clawma-04) |
+| Disable yields | none (experiment) | Diagnostic only | [Changes in clawma-0.4](#changes-in-clawma-04) |
+| GDN key residuals, value slices, prefetch and half-warp inverse | none (Clawma) | Included in 0.4 | [Changes in clawma-0.4](#changes-in-clawma-04) |
+| Fuse the GDN gated output norm | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
+| Fuse shared-expert sigmoid, multiply and add | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
+| Read the BF16 attention gate in place | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
+| Fuse BF16 RMS normalization and scaling | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
+| Move the QSA query pad next to the cast | none (Clawma) | Prerequisite only | [Measurements](#changes-in-clawma-04) |
+| Write the fused RoPE copy into the pad | none (Clawma) | Part of the QSA patch | [Measurements](#changes-in-clawma-04) |
+| QSA padding and fusion together | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
 
 ## Summary
 

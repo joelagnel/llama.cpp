@@ -1,4 +1,4 @@
-# Running clawma-0.3: recipes and comparisons
+# Running clawma-0.4: recipes and comparisons
 
 ## Table of Contents
 
@@ -19,7 +19,7 @@
 ## Build
 
 ```
-git clone -b clawma-0.3 https://github.com/joelagnel/llama.cpp clawma.cpp && cd clawma.cpp
+git clone -b clawma-0.4 https://github.com/joelagnel/llama.cpp clawma.cpp && cd clawma.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=<arch> \
   -DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=/path/to/cutlass
 cmake --build build -j --target llama-server llama-bench llama-perplexity
@@ -28,7 +28,7 @@ cmake --build build -j --target llama-server llama-bench llama-perplexity
 - `<arch>` is `121a-real` on DGX Spark (GB10) and `120a-real` on sm_120 (RTX PRO 6000 Blackwell, RTX 5090). Every performance number here is from GB10 (Linux aarch64, CUDA 13.0); sm_120 was checked for correctness and KLD only, on an RTX PRO 6000. On Windows use the same CMake options with Visual Studio or Ninja.
 - `-DGGML_CUDA_CUTLASS_DIR` points at a CUTLASS 3.x or 4.x source tree. It is needed for the grouped expert GEMMs ([PATCHES.md](PATCHES.md) sections 11, 16 and 17). Without the two CUTLASS options the build works, `GGML_CUDA_NVFP4_GROUPED` and `GGML_CUDA_MXFP8_GROUPED` are ignored and the experts run on MMQ.
 - `GGML_CUDA_DENSE_MXFP8` needs Blackwell and cuBLASLt 12.8 or newer.
-- The `clawma-0.1` branch carries the tip; tags `clawma-0.1`, `clawma-0.2` and `clawma-0.3` mark the releases ([RELEASE.md](RELEASE.md)).
+- The `clawma-0.1` branch carries the tip; tags `clawma-0.1`, `clawma-0.2`, `clawma-0.3` and `clawma-0.4` mark the releases ([RELEASE.md](RELEASE.md)).
 
 ## Checkpoints
 
@@ -66,7 +66,7 @@ The community NVFP4 checkpoint (the one HyperFlare 0.7.7 served) does not conver
 
 ## Recipe B: NVFP4-HQ with MXFP8, recommended
 
-The configuration deployed with clawma-0.3:
+The 0.4 recommendation uses the same weights and settings as the deployed 0.3 configuration.
 
 ```
 M=/path/to/models
@@ -166,6 +166,21 @@ Every setting tried on Qwen4-35B-A3B (Q4_K_XL unless the row says otherwise), wi
 | `GGML_CUDA_DENSE_MXFP8` | 0, 1 | NVFP4-HQ: server 8k prefill +4.4% (3,759 -> 3,926), `llama-bench` 8k +4.4% to +5.4%, decode unchanged; mean KLD vs BF16 0.0644 -> 0.0755; about 3 GB of MXFP8 weights | 1, deployed 2026-12-23; AA battery v3.2 standard: GREEN (Stage 0 and Stage 1, run on an RTX PRO 6000) ([PATCHES.md](PATCHES.md#15-mxfp8-dense-matmuls-opt-in)) |
 | `GGML_CUDA_MXFP8_GROUPED` (build with `-DGGML_CUDA_NVFP4_GROUPED=ON`) | 0, 1 | NVFP4-HQ, with `GGML_CUDA_DENSE_MXFP8=1`: server 8k prefill +6.1% (3,913 -> 4,152), `llama-bench` 8k +6.6%, 4k +7.2%, AgentPerf single end to end 83.3 -> 84.7, decode unchanged; mean KLD vs BF16 0.0755 -> 0.0781; about 10.7 GB of MXFP8 down experts. Without PATCHES.md section 17 it measured +0.1% to +0.7% | 1 ([PATCHES.md](PATCHES.md#17-moe-weighted-reduction-fused-into-the-grouped-gemm)) |
 | Client `maxTokens` (OpenClaw) | 8,192, 32,768 | at 8,192 an all-reasoning reply hit the limit and failed | 32,768 ([qwen4/SERVING.md](qwen4/SERVING.md#client-output-limit-maxtokens)) |
+| Queue during MTP decode | clawma-0.3, wake on work, experimental `LLAMA_SERVER_NO_YIELD=1` | 28.61 / 27.44 / 27.38 ms per round (4 / 4 / 3 runs). Wake on work cut time per round by 4.1% and raised decode from 109.25 to 116.15 tok/s (+6.3%) | Wake on work in 0.4. Discard the no-yield control. [Details](PATCHES.md#changes-in-clawma-04) |
+| Skip zero BF16 key residuals | BF16 GDN prefill | 4k +0.65%, 8k +1.08% (4 pairs) | Included in 0.4 |
+| Three value slices | BF16 GDN prefill | 4k +1.95%, 8k +2.19% (4 pairs) | Included in 0.4 |
+| Prefetch the next GDN chunk | BF16 GDN prefill | 4k +0.54%, 8k +0.36% (4 pairs) | Included in 0.4 |
+| Half-warp GDN inverse | BF16 GDN prefill | 4k +0.39%, 8k +0.50% (4 pairs) | Included in 0.4 |
+| `GGML_CUDA_GDN_SM_COUNT` | Auto, 48 to exercise the Spark schedule on a larger GPU | 112/112 GDN cases passed on RTX PRO 6000 with the override | Leave unset for serving |
+| BF16 GDN prefill | Skip zero key residuals, split values, prefetch, half-warp inverse | Cumulative 4k / 8k gains vs. 0.3 of 4.30% / 3.87% in six pairs | All four in 0.4, no new serving flags. [Per-patch measurements](PATCHES.md#changes-in-clawma-04) |
+| Fuse the GDN gated output norm | On top of all four GDN changes | 4k +3.60%, 8k +3.53% (4 pairs) | Included in 0.4 |
+| Fuse shared-expert sigmoid, multiply and add | After the gated output norm | 4k +0.75%, 8k +0.79% (4 pairs) | Included in 0.4 |
+| Read the BF16 attention gate in place | After the shared-expert fusion | 4k +1.02%, 8k +0.91% (4 pairs) | Included in 0.4 |
+| Fuse BF16 RMS normalization and scaling | After the attention gate | 4k +0.78%, 8k +0.56% (4 pairs) | Included in 0.4 |
+| Move the QSA query pad next to the cast | After BF16 scaling | 4k -0.05%, 8k +0.01% (4 pairs) | Prerequisite only |
+| Write the fused RoPE copy into the pad | After moving the pad | 4k +0.48%, 8k +0.49% (4 pairs) | Part of the QSA patch |
+| QSA padding and fusion together | Against BF16 scaling | 4k +0.61%, 8k +0.74% (4 pairs) | Included in 0.4 |
+| Full prefill stack vs. 0.3 | All nine CUDA optimizations | 4k +10.75%, 8k +10.22% (6 pairs) | Included in 0.4 |
 
 ## Comparison: clawma-0.3 and HyperFlare 0.7.9
 
