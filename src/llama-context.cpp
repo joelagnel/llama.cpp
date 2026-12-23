@@ -2356,7 +2356,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // if a scheduler or a context that shares the compute buffers reallocated them
     const bool allocated = arena.allocated && arena.on_main == on_main && (!on_main || gf_res_prev_active == res);
 
-    if (!graph_reuse_disable && allocated && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_ub)) {
+    // with backend samplers, only the graph that last built their chains can be reused
+    const bool sampling_bound = sampling.samplers.empty() || gf_res_sampling == res;
+
+    if (!graph_reuse_disable && allocated && sampling_bound && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_ub)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2386,6 +2389,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+
+        gf_res_sampling = res;
 
         if (!ggml_backend_sched_alloc_graph(sched_ub, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -3533,6 +3538,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 
 void llama_context::gf_res_invalidate() {
     gf_res_prev_active = nullptr;
+    gf_res_sampling    = nullptr;
     for (auto & arena : gf_res_prev) {
         arena.allocated = false;
     }
@@ -3651,6 +3657,9 @@ ggml_cgraph * llama_context::graph_build_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    // the reserve graph built the sampler chains, so their inputs are no longer those of an arena
+    gf_res_sampling = nullptr;
 
     this->n_outputs = save_n_outputs;
 

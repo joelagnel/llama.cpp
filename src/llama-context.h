@@ -530,6 +530,10 @@ private:
     // the graph allocated in the main scheduler
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the graph whose input tensors the backend samplers point to: a sampler keeps the inputs of the last graph that
+    // built its chain (e.g. the uniforms of dist), so reusing another arena would set the inputs of this graph
+    const llm_graph_result * gf_res_sampling = nullptr;
+
     // forget which graphs are allocated, after the graph results were reset
     void gf_res_invalidate();
 
