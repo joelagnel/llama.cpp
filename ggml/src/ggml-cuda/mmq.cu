@@ -409,6 +409,8 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+static constexpr int64_t MMQ_DENSE_CUBLAS_MIN_BATCH = 2048;
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
@@ -465,6 +467,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (smpbo < 48 * 1024) {
             return false;
         }
+    }
+
+    // sm_12x (RTX 50, GB10): from 2048 tokens the dequantization + cuBLAS BF16/F16 GEMM beats MMQ for dense matmuls
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL && cc < GGML_CUDA_CC_RUBIN && n_experts == 0 &&
+            ne11 >= MMQ_DENSE_CUBLAS_MIN_BATCH) {
+        return false;
     }
 
     if (turing_mma_available(cc)) {
