@@ -163,9 +163,14 @@ __device__ __forceinline__ void store(matrix<R, C, LO> & m, const acc & x, int r
 }
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 
-// Each block owns V independent value columns and advances by C tokens.
+// Each block owns at most V independent value columns and advances by C tokens.
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
 // T: type of q, k and v
+// A head splits into slices(V) blocks; when they cannot be equal, the first ones are one N-column tile wider.
+template <int V> constexpr int slices() {
+    return (D + V - 1) / V;
+}
+
 template <typename T, int C, int V, int BLOCKS = 1>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args<T> a) {
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
@@ -178,7 +183,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #else
     constexpr int N = 8;
 #endif // GGML_USE_HIP
-    static_assert(C >= 16 && (C & (C - 1)) == 0 && V % N == 0 && D % V == 0, "invalid GDN tile");
+    constexpr int tiles = D / N;  // value column tiles of a head
+    constexpr int S = slices<V>();
+    static_assert(C >= 16 && (C & (C - 1)) == 0 && V % N == 0 && V == N * ((tiles + S - 1) / S), "invalid GDN tile");
     extern __shared__ __align__(128) unsigned char bytes[];
     auto & s    = *reinterpret_cast<shared_t<T, C, V> *>(bytes);
     const int lane = threadIdx.x;
@@ -186,10 +193,14 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const int tid = warp * warp_size + lane;
     const int sub = warp_size > 32 ? lane / 32 : 0;
     const int slane = warp_size > 32 ? lane % 32 : lane;
-    const int slice = blockIdx.x % (D / V);
-    const int h = (blockIdx.x / (D / V)) % a.H;
-    const int seq = blockIdx.x / ((D / V) * a.H);
-    const int v0 = slice * V;
+    const int slice = blockIdx.x % S;
+    const int h = (blockIdx.x / S) % a.H;
+    const int seq = blockIdx.x / (S * a.H);
+    // column tiles of this slice and its first column, constants when the slices are equal
+    constexpr bool equal = tiles % S == 0;
+    const int cols = equal ? V / N : tiles / S + (slice < tiles % S);
+    const int width = cols * N;
+    const int v0 = equal ? slice * V : (slice * (tiles / S) + min(slice, tiles % S)) * N;
     // ragged: the tokens of this seq are [tok0, tok0 + n_tokens) of dim 2, the seq strides are 0
     const bool ragged = a.seq_info != nullptr;
     const int64_t tok0 = ragged ? a.seq_info[4 * seq + 1] : 0;
@@ -203,10 +214,20 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     constexpr int state_tiles = (D / 16) * (V / N);
     constexpr int PER_WARP = state_tiles / warps;
     static_assert(state_tiles % warps == 0, "state must divide across warps");
+    // state tile j of this warp, false past the columns of a narrower slice
+    auto state_tile = [&](int j, int & r, int & c) {
+        const int ti = warp + j * warps;
+        r = (ti / cols) * 16;
+        c = (ti % cols) * N;
+        return equal || ti < (D / 16) * cols;
+    };
     acc state[PER_WARP];
 #pragma unroll
     for (int j = 0; j < PER_WARP; ++j) {
-        const int tile_index = warp + j * warps, r = (tile_index / (V / N)) * 16, c = (tile_index % (V / N)) * N;
+        int r, c;
+        if (!state_tile(j, r, c)) {
+            continue;
+        }
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
             state[j].x[i] = a.state[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)];
@@ -280,8 +301,10 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         }
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps;
-            store(s.scratch.state, state[j], (ti / (V / N)) * 16, (ti % (V / N)) * N);
+            int r, c;
+            if (state_tile(j, r, c)) {
+                store(s.scratch.state, state[j], r, c);
+            }
         }
         __syncthreads();
         if constexpr (PREFETCH) {
@@ -299,9 +322,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                     return;
                 }
             }
-            for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (V == 32 ? 4 : warps)) {
-                const int r = (ti / (V / N)) * 16;
-                const int c = (ti % (V / N)) * N;
+            for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * cols; ti += (V == 32 ? 4 : warps)) {
+                const int r = (ti / cols) * 16;
+                const int c = (ti % cols) * N;
                 acc qs;
                 acc ks;
                 product<D, false, true>(qs, s.q, s.scratch.state, r, c);
@@ -374,19 +397,19 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         }
         __syncthreads();
         // solved = inverse * delta
-        for (int ti = warp; ti < (C / 16) * (V / N); ti += warps) {
-            const int r = (ti / (V / N)) * 16;
-            const int c = (ti % (V / N)) * N;
+        for (int ti = warp; ti < (C / 16) * cols; ti += warps) {
+            const int r = (ti / cols) * 16;
+            const int c = (ti % cols) * N;
             acc       x;
             product<C, false, true>(x, s.inverse, s.delta, r, c);
             store(s.scratch.solved, x, r, c);
         }
         __syncthreads();
         // out = base output + P * solved
-        for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < (C / 16) * (V / N) && (!SPLIT_PROJECTION || warp >= 4);
+        for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < (C / 16) * cols && (!SPLIT_PROJECTION || warp >= 4);
              ti += warps) {
-            const int r = (ti / (V / N)) * 16;
-            const int c = (ti % (V / N)) * N;
+            const int r = (ti / cols) * 16;
+            const int c = (ti % cols) * N;
             acc       x;
             product<C, false, true>(x, s.p, s.scratch.solved, r, c);
 #pragma unroll
@@ -399,9 +422,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             }
         }
         // S = decay(chunk) * S + K^T * (solved * decay to chunk end)
-        for (int i = tid; i < C * V; i += warps * warp_size) {
-            const int t = i / V;
-            const int v = i % V;
+        for (int i = tid; i < C * width; i += warps * warp_size) {
+            const int t = i / width;
+            const int v = i % width;
             const int j = s.scratch.solved.index(t, v);
             const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
             s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
@@ -410,9 +433,10 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         const float decay = expf(s.prefix[valid - 1]);
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
-            const int ti = warp + j * warps;
-            const int r = (ti / (V / N)) * 16;
-            const int c = (ti % (V / N)) * N;
+            int r, c;
+            if (!state_tile(j, r, c)) {
+                continue;
+            }
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 state[j].x[i] *= decay;
@@ -427,9 +451,10 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     }
 #pragma unroll
     for (int j = 0; j < PER_WARP; ++j) {
-        const int ti = warp + j * warps;
-        const int r = (ti / (V / N)) * 16;
-        const int c = (ti % (V / N)) * N;
+        int r, c;
+        if (!state_tile(j, r, c)) {
+            continue;
+        }
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
             a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
@@ -465,9 +490,20 @@ enum class gdn_path {
     ar,
     slice32_one_block,
     slice32_two_blocks,
+    slice48_two_blocks,
     slice64,
     whole_head
 };
+
+// SMs available to the grid. GGML_CUDA_GDN_SM_COUNT overrides the count of the device, for example
+// GGML_CUDA_GDN_SM_COUNT=48 runs the DGX Spark (GB10) schedule on a larger GPU to test it.
+static int gdn_sm_count(int device) {
+    static const int sm_count = [] {
+        const char * env = getenv("GGML_CUDA_GDN_SM_COUNT");
+        return env ? atoi(env) : 0;
+    }();
+    return sm_count > 0 ? sm_count : ggml_cuda_info().devices[device].nsm;
+}
 
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
@@ -478,7 +514,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
-    const auto & info = ggml_cuda_info().devices[device];
+    const auto &  info  = ggml_cuda_info().devices[device];
+    const int64_t nsm   = gdn_sm_count(device);
+    const int64_t heads = a.H * a.n_seqs;
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (n_tokens < 2048) {
@@ -490,9 +528,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         if (!amd_mfma_available(info.cc)) {
             return gdn_path::ar;
         }
-        const int64_t blocks            = a.H * a.n_seqs * 2;
-        const int64_t blocks_nwaves     = (blocks + info.nsm - 1) / info.nsm;
-        const int64_t blocks_efficiency = 100 * blocks / (info.nsm * blocks_nwaves);
+        const int64_t blocks            = heads * 2;
+        const int64_t blocks_nwaves     = (blocks + nsm - 1) / nsm;
+        const int64_t blocks_efficiency = 100 * blocks / (nsm * blocks_nwaves);
         if (blocks_nwaves > 1 && blocks_efficiency < 60) {
             return gdn_path::ar;
         }
@@ -500,7 +538,7 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     }
     return gdn_path::ar;
 #elif defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(info);
+    GGML_UNUSED_VARS(info, nsm, heads);
     return gdn_path::ar;
 #else
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
@@ -510,12 +548,21 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         return gdn_path::ar;
     }
     // Value splitting pays off when whole heads leave at least half the SMs idle.
-    if (a.H * a.n_seqs * 2 <= info.nsm) {
+    if (heads * 2 <= nsm) {
         // A grid that already fits in one wave benefits from a larger register budget.
-        if (a.H * a.n_seqs * 4 <= info.nsm) {
+        if (heads * 4 <= nsm) {
             return init<T, 16, 32, 1>(device) ? gdn_path::slice32_one_block : gdn_path::ar;
         }
         return init<T, 16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
+    }
+    // Whole heads still leave SMs idle in their last wave. Three slices of 48/40/40 columns run two blocks per SM, a
+    // pair of them takes about SLICE48_PAIR_TIME / 16 of the time of a whole head alone. Split when the waves of
+    // slices are faster, e.g. 32 heads on 48 SMs: one wave of 96 slices instead of one of 32 heads.
+    constexpr int64_t SLICE48_PAIR_TIME = 12;
+    const int64_t     head_waves        = (heads + nsm - 1) / nsm;
+    const int64_t     slice48_waves     = (heads * slices<48>() + 2 * nsm - 1) / (2 * nsm);
+    if (slice48_waves * SLICE48_PAIR_TIME < head_waves * 16 && init<T, 16, 48, 2>(device)) {
+        return gdn_path::slice48_two_blocks;
     }
     return init<T, 16, 128>(device) ? gdn_path::whole_head : gdn_path::ar;
 #endif // GGML_USE_HIP
@@ -546,6 +593,9 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
         gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_t<T, 16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<T, 16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_t<T, 16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice48_two_blocks) {
+        gdn_single<T, 16, 48, 2>
+            <<<a.H * a.n_seqs * slices<48>(), dim3(32, 8), sizeof(shared_t<T, 16, 48>), stream>>>(a);
     } else {
         gdn_single<T, 16, 128><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared_t<T, 16, 128>), stream>>>(a);
     }
