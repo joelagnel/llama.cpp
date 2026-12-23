@@ -2190,10 +2190,13 @@ struct test_ssm_scan_cache_fusion : public test_case {
 // the conv state of a recurrent layer, then silu(ssm_conv), with the nodes in the order of the CUDA graph_optimize
 // replay: the window columns gathered from the history, the new columns appended and stored back (build_conv_state_replay)
 // else:   the state concatenated with the new columns, the last columns stored back (build_conv_state)
+// type: of x and the result, a BF16 graph casts the F32 state to BF16 in front of the concat
 struct test_ssm_conv_state : public test_case {
-    const int64_t C, Ts, S;
-    const bool    replay;
-    const bool    keep; // replay: store the new columns behind the window, else only the last window
+    const ggml_type type;
+    const int64_t   C, Ts, S;
+    const bool      replay;
+    const bool      keep;  // replay: store the new columns behind the window, else only the last window
+    const bool      exact; // verify only the store, bit for bit: the values of the concat, so a BF16 window is rounded
 
     static constexpr int64_t n_conv = 3;
     static constexpr int64_t n_hist = n_conv + 4;
@@ -2209,11 +2212,17 @@ struct test_ssm_conv_state : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(C, Ts, S, replay, keep);
+        return VARS_TO_STR7(type, C, Ts, S, replay, keep, exact);
     }
 
-    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true)
-        : C(C), Ts(Ts), S(S), replay(replay), keep(keep) {}
+    double max_nmse_err() override {
+        // the CUDA conv rounds the result once, the CPU after the conv and after the silu
+        return exact ? 0.0 : type != GGML_TYPE_F32 ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    test_ssm_conv_state(ggml_type type = GGML_TYPE_F32, int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true,
+            bool keep = true, bool exact = false)
+        : type(type), C(C), Ts(Ts), S(S), replay(replay), keep(keep), exact(exact) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -2240,7 +2249,7 @@ struct test_ssm_conv_state : public test_case {
 
         // the cells of the ubatch start at cell 1
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C*n_cols, S + 2);
-        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, Ts, S);
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, type, C, Ts, S);
         ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, C);
         ggml_set_name(state, "state");
 
@@ -2251,7 +2260,11 @@ struct test_ssm_conv_state : public test_case {
         if (replay) {
             ggml_tensor * cols = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_conv, S);
             ggml_tensor * hist = ggml_reshape_3d(ctx, rows, C, n_hist, S);
-            ggml_tensor * cat  = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+            ggml_tensor * win  = ggml_get_rows(ctx, hist, cols);
+            if (type != GGML_TYPE_F32) {
+                win = ggml_cast(ctx, win, type);
+            }
+            ggml_tensor * cat = ggml_concat(ctx, win, x, 1);
 
             const int64_t n_dst = keep ? n_conv + Ts : n_conv;
             GGML_ASSERT(n_dst <= n_hist);
@@ -2262,7 +2275,16 @@ struct test_ssm_conv_state : public test_case {
             st     = ggml_cpy(ctx, tail, hist_dst);
             conv_x = ggml_cont(ctx, ggml_transpose(ctx, cat));
         } else {
-            conv_x = ggml_concat(ctx, ggml_reshape_3d(ctx, rows, n_conv, C, S), ggml_transpose(ctx, x), 0);
+            ggml_tensor * xt = ggml_transpose(ctx, x);
+            ggml_tensor * cs = ggml_reshape_3d(ctx, rows, n_conv, C, S);
+            if (type != GGML_TYPE_F32) {
+                // graph_optimize puts the cast right in front of the concat
+                if (gf) {
+                    ggml_build_forward_expand(gf, xt);
+                }
+                cs = ggml_cast(ctx, cs, type);
+            }
+            conv_x = ggml_concat(ctx, cs, xt, 0);
 
             ggml_tensor * last = ggml_view_3d(ctx, conv_x, n_conv, C, S, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, Ts));
             ggml_tensor * cell = ggml_view_2d(ctx, state, n_conv*C, S, state->nb[1], state->nb[1]);
@@ -2275,7 +2297,9 @@ struct test_ssm_conv_state : public test_case {
 
         ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
         ggml_set_name(out, "out");
-        verify.push_back(out);
+        if (!exact) {
+            verify.push_back(out);
+        }
         return out;
     }
 };
@@ -5129,20 +5153,33 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // conv state + store + ssm_conv + silu fusion (including multi-tile prompt lengths > 64)
-    for (bool keep : { true, false }) {
-        test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
-        test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
-        test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, true, keep));
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (bool keep : { true, false }) {
+            test_cases.emplace_back(new test_ssm_conv_state(type, 1024,  1, 1, true, keep));
+            test_cases.emplace_back(new test_ssm_conv_state(type, 1024,  4, 1, true, keep));
+            test_cases.emplace_back(new test_ssm_conv_state(type, 256,   3, 5, true, keep));
+        }
+        test_cases.emplace_back(new test_ssm_conv_state(type, 10240, 4, 1, true, true));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 32, 2, true, false));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 40, 1, true, false));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 130, 2, true, false));
+        for (int64_t Ts : { 1, 2, 8, 32, 40, 130, 512 }) {
+            test_cases.emplace_back(new test_ssm_conv_state(type, 1024, Ts, 1, false, false));
+        }
+        test_cases.emplace_back(new test_ssm_conv_state(type, 10240, 1, 1, false, false));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 256,   3, 5, false, false));
     }
-    test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
-    test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
-    test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
-    test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, true, false));
-    for (int64_t Ts : { 1, 2, 8, 32, 40, 130, 512 }) {
-        test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
+    // the stores that hold window columns, bit exact
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 1, 1, true,  true,  true));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 256,  3, 5, true,  true,  true));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 1, 1, true,  false, true));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 1024, 2, 1, false, false, true));
+        test_cases.emplace_back(new test_ssm_conv_state(type, 256,  1, 5, false, false, true));
     }
-    test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
-    test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    // the qwen4exp gated delta net layer: 8192 channels, a 4096 token ubatch
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_BF16, 8192, 4096, 1, true,  false));
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_BF16, 8192, 4096, 1, false, false));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));
