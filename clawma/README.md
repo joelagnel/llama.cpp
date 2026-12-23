@@ -2,7 +2,7 @@
 
 A llama.cpp fork: an optimized, well-understood llama.cpp tree and the harness around it. It closely tracks upstream master, carries out-of-tree PRs and kernel work until they land upstream, and measures every change. Current focus: **Qwen4-35B-A3B on a DGX Spark (GB10, sm_121a)**.
 
-Start here: [RECIPES.md](RECIPES.md) to run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in.
+Start here: [RELEASE.md](RELEASE.md) for what the current release (clawma-0.2) contains, [RECIPES.md](RECIPES.md) to run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in. Every documentation file is listed in the [documentation index](#documentation-index).
 
 Two goals:
 
@@ -11,22 +11,42 @@ Two goals:
 
 Later the same suite is meant to feed a dashboard of state-of-the-art models, to keep llama.cpp in good shape as new models land.
 
-## Contents of this directory
+## Documentation index
+
+### By task
+
+| I want to | Read |
+|---|---|
+| See what changed in a release | [RELEASE.md](RELEASE.md) |
+| Build and run the recommended configuration | [RECIPES.md](RECIPES.md), then [qwen4/SERVING.md](qwen4/SERVING.md#server-settings) |
+| Run it as an always-on provider | [qwen4/SERVING.md](qwen4/SERVING.md) |
+| Pick a checkpoint | [CHECKPOINTS.md](CHECKPOINTS.md), accuracy in [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2) |
+| Know what is in the tree and why | [PATCHES.md](PATCHES.md) ([inventory](PATCHES.md#inventory), [summary](PATCHES.md#summary)) |
+| Know every setting tried and the measurement behind it | [RECIPES.md, configuration ledger](RECIPES.md#configuration-ledger) |
+| Compare with upstream llama.cpp and HyperFlare | [qwen4/RESULTS.md](qwen4/RESULTS.md), [RECIPES.md](RECIPES.md#comparison-upstream-llamacpp-clawma-01-and-hyperflare) |
+| See where prefill time goes | [qwen4/RESULTS.md](qwen4/RESULTS.md#where-prefill-time-goes-recipe-b), [BASELINE.md](BASELINE.md) |
+| Pick the next optimization | [PATCHES.md candidates](PATCHES.md#candidates-not-applied), then [DEADENDS.md](DEADENDS.md) |
+| Measure a change | [TOOLS.md](TOOLS.md), [AGENTS.md](AGENTS.md), [METHODOLOGY.md](METHODOLOGY.md) |
+
+### All files
 
 | File | What it is |
 |---|---|
-| [qwen4/RESULTS.md](qwen4/RESULTS.md) | Qwen4-35B-A3B results: performance of clawma-0.1, upstream llama.cpp and HyperFlare, speculative decoding statistics, accuracy against BF16, AA accuracy battery, draft model study |
-| [CHECKPOINTS.md](CHECKPOINTS.md) | Every Qwen4-35B-A3B checkpoint considered: original weights, ModelOpt and other NVFP4 releases, GGUFs, local conversions, measured accuracy |
-| [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, and the comparison with upstream llama.cpp and HyperFlare |
+| [RELEASE.md](RELEASE.md) | Release notes: clawma-0.2 and clawma-0.1, with changes, recommended configuration, results, hardware scope and known issues |
+| [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, the configuration ledger, and the comparison with upstream llama.cpp and HyperFlare |
 | [PATCHES.md](PATCHES.md) | Inventory of every patch considered (applied, already upstream, candidates not applied, dropped), and for each applied one: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
-| [METHODOLOGY.md](METHODOLOGY.md) | How the tree tracks upstream, where optimizations come from (OOT PRs, FlashInfer and CUTLASS kernels), the loop and acceptance gates, upstreaming |
-| [RUN.md](RUN.md) | Short run guide (superseded by RECIPES.md for clawma-0.1) |
-| [BASELINE.md](BASELINE.md) | Measured numbers: where prefill and decode time goes, the gap to HyperFlare, reference results, slots marked `TBD` for the final suite |
-| [AGENTS.md](AGENTS.md) | The improvement loop, commands, measurement rules and acceptance gates |
+| [qwen4/RESULTS.md](qwen4/RESULTS.md) | Qwen4-35B-A3B results: performance of Clawma, upstream llama.cpp and HyperFlare, speculative decoding statistics, where prefill time goes, accuracy against BF16, AA accuracy battery, draft model study |
+| [qwen4/SERVING.md](qwen4/SERVING.md) | Running Qwen4-35B-A3B as an always-on provider: server flags, PLE table and `--load-mode` (vs HyperFlare's `--embedding-table-storage`), memory budget, client `maxTokens`, slots |
+| [CHECKPOINTS.md](CHECKPOINTS.md) | Every Qwen4-35B-A3B checkpoint considered: original weights, ModelOpt and other NVFP4 releases, GGUFs, local conversions, measured accuracy |
+| [BASELINE.md](BASELINE.md) | Measured numbers: where prefill and decode time goes, the gap to HyperFlare, reference results |
 | [DEADENDS.md](DEADENDS.md) | What was tried that measured neutral, negative or inaccurate, with numbers |
+| [METHODOLOGY.md](METHODOLOGY.md) | How the tree tracks upstream, where optimizations come from (OOT PRs, FlashInfer and CUTLASS kernels), the loop and acceptance gates, upstreaming |
+| [AGENTS.md](AGENTS.md) | The improvement loop, commands, measurement rules and acceptance gates |
 | [TOOLS.md](TOOLS.md) | Design of the benchmark suite, the accuracy check and the profiling scripts |
-| `bench/` | `run_suite.sh`, `summary.py`, `run_accuracy.sh`, `acc_weights_study.sh`, `env.sh` |
-| `profile/` | `run_profile.sh`, `prof_sum.py`, `attr_analyze.py`, `attr_ops.py`, `attr_hf.py` |
+| [RUN.md](RUN.md) | Short run guide from before clawma-0.1 (superseded by RECIPES.md) |
+| `bench/` | `run_suite.sh`, `summary.py`, `run_accuracy.sh`, `acc_weights_study.sh`, `env.sh` (described in [TOOLS.md](TOOLS.md)) |
+| `profile/` | `run_profile.sh`, `prof_sum.py`, `attr_analyze.py`, `attr_ops.py`, `attr_hf.py` (described in [TOOLS.md](TOOLS.md)) |
+| `vocab-65536.json`, `vocab-106000.json` | Reduced draft vocabularies for `--spec-draft-vocab` ([PATCHES.md 3](PATCHES.md#3-reduced-draft-lm-head-trimmed-draft-vocabulary)) |
 
 ## Build
 
@@ -37,6 +57,8 @@ export CUDACXX=/usr/local/cuda/bin/nvcc
 cmake -S . -B build -DGGML_NATIVE=ON -DGGML_CUDA=ON -DGGML_CURL=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES=121a-real
 cmake --build build -j6 --target llama-server llama-bench llama-perplexity test-backend-ops
 ```
+
+For the grouped NVFP4 expert GEMM ([PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts)), add `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=/path/to/cutlass` and run with `GGML_CUDA_NVFP4_GROUPED=1`.
 
 `llama-perplexity` is needed for the accuracy check and is not part of the default targets used by the suite.
 
