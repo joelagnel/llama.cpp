@@ -1343,14 +1343,17 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor * scale    = cgraph->nodes[node_idx+1];
 
-        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+        // F32, or BF16 (the q and k norms of the delta net with BF16 activations)
+        const ggml_type type = rms_norm->type;
+        if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->src[0]->type != type) {
             return false;
         }
 
         float bias;
         memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
 
-        return bias == 0.0f && scale->type == GGML_TYPE_F32;
+        // the kernel writes dst as contiguous rows
+        return bias == 0.0f && scale->type == type && ggml_is_contiguous(scale);
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY

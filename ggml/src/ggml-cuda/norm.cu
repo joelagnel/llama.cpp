@@ -306,10 +306,11 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             r.w += a.w;
                         }
                         if constexpr (do_scale) {
-                            r.x *= scale_out;
-                            r.y *= scale_out;
-                            r.z *= scale_out;
-                            r.w *= scale_out;
+                            // the norm rounded to T, as the unfused SCALE reads it
+                            r.x = ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x)) * scale_out;
+                            r.y = ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y)) * scale_out;
+                            r.z = ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z)) * scale_out;
+                            r.w = ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w)) * scale_out;
                         }
                         if constexpr (do_gate) {
                             // the unfused ops round the norm to T and the sigmoid to T_gate, op_sigmoid of the unary ops
@@ -401,7 +402,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col]);
                     } else if constexpr (do_scale) {
-                        dstc[col] = ggml_cuda_cast<T>(scale_out * (scale * xi));
+                        dstc[col] = ggml_cuda_cast<T>(scale_out * ggml_cuda_cast<float>(ggml_cuda_cast<T>(scale * xi)));
                     } else {
                         dstc[col] = ggml_cuda_cast<T>(scale * xi);
                     }
@@ -1003,11 +1004,10 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor) {
     const ggml_tensor * src0   = dst->src[0];
-    float *             dst_d  = (float *) scale_tensor->data;
     cudaStream_t        stream = ctx.stream();
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT(scale_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type == src0->type && scale_tensor->type == src0->type);
 
     GGML_TENSOR_UNARY_OP_LOCALS;
 
@@ -1024,7 +1024,9 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     const int64_t s02 = nb02 / ts0;
     const int64_t s03 = nb03 / ts0;
 
-    rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
+    rms_norm_launch_typed(scale_tensor, [&](auto * dst_d) {
+        rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
+    });
 }
 
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {

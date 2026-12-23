@@ -4730,6 +4730,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 5, 4, 3 }, 4, eps, false));
         }
     }
+    // BF16 x, the q and k norms of the delta net layers with BF16 activations
+    for (uint32_t n : { 64, 128, 1025 }) {
+        test_cases.emplace_back(new test_norm_scale(GGML_TYPE_BF16, { n, 5, 4, 3 }, 1e-6f, true, 0.0884f));
+    }
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
 
     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
