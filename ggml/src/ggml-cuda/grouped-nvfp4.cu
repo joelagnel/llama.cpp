@@ -539,6 +539,14 @@ bool ggml_cuda_nvfp4_grouped_usable(
     if (!ids) {
         return false;
     }
+    // the repacked weights are kept by address: a copy of host weights in a compute buffer (the scheduler copies them to the
+    // GPU for a large batch) holds other weights at the same address in a later graph
+    const auto in_weights = [](const ggml_tensor * t) {
+        return t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    };
+    if (!env_nocache() && (!in_weights(src0) || (fusion && fusion->gate && !in_weights(fusion->gate)))) {
+        return false;
+    }
     // MXFP8: other weight types, one src1 row per expert slot, no fusion
     const bool mxfp8 = src0->type != GGML_TYPE_NVFP4;
     if (mxfp8 ? (!env_mxfp8_enabled() || ggml_get_to_bf16_cuda(src0->type) == nullptr || fusion || src1->ne[1] == 1 ||
