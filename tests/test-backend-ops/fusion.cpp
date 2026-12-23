@@ -656,6 +656,66 @@ struct test_rms_norm_gate : public test_case {
     }
 };
 
+// GGML_OP_UNARY(SIGMOID) + GGML_OP_MUL + GGML_OP_ADD: the shared expert of Qwen3Next and qwen4exp, gated by the sigmoid of
+// one F32 value per token, then added to the routed experts. With BF16 activations both expert outputs are BF16.
+struct test_sigmoid_mul_add : public test_case {
+    const ggml_type type;      // the expert outputs
+    const ggml_type type_gate;
+    const std::array<int64_t, 4> ne;
+    const bool swap;           // the gated expert is the first operand of the ADD
+    const std::string tail;    // extra consumer, see build_graph()
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SIGMOID_MUL_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, type_gate, ne, swap, tail);
+    }
+
+    test_sigmoid_mul_add(ggml_type type = GGML_TYPE_BF16, ggml_type type_gate = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {2048, 9, 1, 1}, bool swap = false, std::string tail = "")
+        : type(type), type_gate(type_gate), ne(ne), swap(swap), tail(std::move(tail)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * shexp = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(shexp, "shexp");
+        ggml_tensor * moe = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(moe, "moe");
+        ggml_tensor * gate = ggml_new_tensor_4d(ctx, type_gate, 1, ne[1], ne[2], ne[3]);
+        ggml_set_name(gate, "gate");
+
+        ggml_tensor * sig = ggml_sigmoid(ctx, gate);
+        ggml_set_name(sig, "sig");
+        ggml_tensor * gated = ggml_mul(ctx, shexp, sig);
+        ggml_set_name(gated, "gated");
+        ggml_tensor * out = swap ? ggml_add(ctx, gated, moe) : ggml_add(ctx, moe, gated);
+
+        if (tail == "reuse_mul") {
+            // a second read of the gated expert must block the fusion (an ADD would be fused with the first one)
+            ggml_set_name(out, "sum");
+            out = ggml_mul(ctx, out, gated);
+        } else if (tail == "reuse_sig") {
+            // a second read of the sigmoid must block the fusion
+            ggml_set_name(out, "sum");
+            out = ggml_mul(ctx, out, sig);
+        } else if (!tail.empty()) {
+            GGML_ABORT("unknown tail %s", tail.c_str());
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    double max_nmse_err() override {
+        // the fused kernel rounds as the unfused ops do
+        return 1e-7;
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -4650,6 +4710,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     // F32 activations build the norm first
     test_cases.emplace_back(new test_rms_norm_gate(GGML_TYPE_F32, {128, 4, 7, 1}, true));
+
+    // the gated shared expert added to the routed experts
+    for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{{2048, 9, 1, 1}, {256, 5, 3, 2}, {130, 7, 1, 1}}) {
+            for (bool swap : {false, true}) {
+                test_cases.emplace_back(new test_sigmoid_mul_add(type, GGML_TYPE_F32, ne, swap));
+            }
+        }
+        // must not fuse
+        test_cases.emplace_back(new test_sigmoid_mul_add(type, GGML_TYPE_F32, {2048, 9, 1, 1}, false, "reuse_mul"));
+        test_cases.emplace_back(new test_sigmoid_mul_add(type, GGML_TYPE_F32, {2048, 9, 1, 1}, false, "reuse_sig"));
+    }
+    test_cases.emplace_back(new test_sigmoid_mul_add(GGML_TYPE_BF16, GGML_TYPE_BF16, {2048, 9, 1, 1}));
 
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));

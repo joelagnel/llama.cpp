@@ -1,5 +1,7 @@
 #include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "common-launch.cuh"
+#include "common-math.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -779,6 +781,73 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
+    }
+}
+
+/* fused sigmoid gate + mul + add */
+
+// dst = res + x*sigmoid(g) with one F32 g per row of x, rounded to T after the MUL and the ADD as the unfused ops store
+// (the gated shared expert added to the routed experts); vec values per thread, ne0 % vec == 0
+template <typename T, int vec>
+static __global__ void sigmoid_mul_add_kernel(const T * x, const float * g, const T * res, T * dst, const uint32_t n, const uint3 ne0_vec) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    const uint32_t row = fastdiv(i, ne0_vec);
+
+    ggml_cuda_pdl_sync();
+    T xv[vec];
+    T rv[vec];
+    ggml_cuda_memcpy_1<sizeof(xv)>(xv, x   + i*vec);
+    ggml_cuda_memcpy_1<sizeof(rv)>(rv, res + i*vec);
+    const float s = op_sigmoid(g[row]);
+
+#pragma unroll
+    for (int j = 0; j < vec; ++j) {
+        const float gated = ggml_cuda_cast<float>(ggml_cuda_cast<T>(ggml_cuda_cast<float>(xv[j]) * s));
+        rv[j] = ggml_cuda_cast<T>(ggml_cuda_cast<float>(rv[j]) + gated);
+    }
+    ggml_cuda_memcpy_1<sizeof(rv)>(dst + i*vec, rv);
+}
+
+template <typename T>
+static void sigmoid_mul_add_cuda(const T * x, const float * g, const T * res, T * dst, const int64_t ne0, const int64_t nrows, cudaStream_t stream) {
+    const int vec = ne0 % 4 == 0 && (uintptr_t) x % (4*sizeof(T)) == 0 && (uintptr_t) res % (4*sizeof(T)) == 0 &&
+                    (uintptr_t) dst % (4*sizeof(T)) == 0 ? 4 : 1;
+    const int64_t n = ne0*nrows / vec;
+    GGML_ASSERT(n <= UINT32_MAX - CUDA_NEG_BLOCK_SIZE);
+
+    const int num_blocks = (n + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    const uint3 ne0_vec = init_fastdiv_values((uint32_t) (ne0 / vec));
+    if (vec == 4) {
+        ggml_cuda_kernel_launch(sigmoid_mul_add_kernel<T, 4>, launch_params, x, g, res, dst, (uint32_t) n, ne0_vec);
+    } else {
+        ggml_cuda_kernel_launch(sigmoid_mul_add_kernel<T, 1>, launch_params, x, g, res, dst, (uint32_t) n, ne0_vec);
+    }
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * sigmoid, const ggml_tensor * mul, ggml_tensor * add) {
+    const ggml_tensor * g   = sigmoid->src[0];
+    const ggml_tensor * x   = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
+    const ggml_tensor * res = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && sigmoid->type == GGML_TYPE_F32 && ggml_is_contiguous(g));
+    GGML_ASSERT(x->type == add->type && res->type == add->type && mul->type == add->type);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(res) && ggml_is_contiguous(add));
+    GGML_ASSERT(g->ne[0] == 1 && ggml_nelements(g) == ggml_nrows(x));
+
+    if (add->type == GGML_TYPE_BF16) {
+        sigmoid_mul_add_cuda((const nv_bfloat16 *) x->data, (const float *) g->data, (const nv_bfloat16 *) res->data,
+                             (nv_bfloat16 *) add->data, x->ne[0], ggml_nrows(x), ctx.stream());
+    } else {
+        GGML_ASSERT(add->type == GGML_TYPE_F32);
+        sigmoid_mul_add_cuda((const float *) x->data, (const float *) g->data, (const float *) res->data,
+                             (float *) add->data, x->ne[0], ggml_nrows(x), ctx.stream());
     }
 }
 

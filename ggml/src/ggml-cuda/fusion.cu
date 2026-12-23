@@ -2277,6 +2277,51 @@ static void ggml_cuda_rms_norm_gate_alloc_deps(ggml_cgraph * cgraph, int i, ggml
     }
 }
 
+// SIGMOID(g) -> MUL(x) -> ADD(res) with one F32 g per row of x: the shared expert of Qwen3Next and qwen4exp, gated by its own
+// sigmoid and added to the routed experts (build_layer_ffn)
+static int ggml_cuda_try_fuse_sigmoid_mul_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) {
+        return 0;
+    }
+
+    const ggml_tensor * sigmoid = cgraph->nodes[i];
+    const ggml_tensor * mul     = cgraph->nodes[i + 1];
+    ggml_tensor *       add     = cgraph->nodes[i + 2];
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || mul->src[1] != sigmoid || (add->src[0] != mul && add->src[1] != mul)) {
+        return 0;
+    }
+
+    const ggml_tensor * g   = sigmoid->src[0];
+    const ggml_tensor * x   = mul->src[0];
+    const ggml_tensor * res = add->src[0] == mul ? add->src[1] : add->src[0];
+    const ggml_type     t   = add->type;
+
+    if ((t != GGML_TYPE_F32 && t != GGML_TYPE_BF16) || x->type != t || mul->type != t || res->type != t ||
+        g->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32) {
+        return 0;
+    }
+
+    // one gate value per row, no broadcast of x or res
+    if (g->ne[0] != 1 || g->ne[1] != x->ne[1] || g->ne[2] != x->ne[2] || g->ne[3] != x->ne[3] ||
+        !ggml_are_same_shape(x, mul) || !ggml_are_same_shape(x, res) || !ggml_are_same_shape(x, add) ||
+        !ggml_is_contiguous(g) || !ggml_is_contiguous(x) || !ggml_is_contiguous(res) || !ggml_is_contiguous(add)) {
+        return 0;
+    }
+
+    // a thread reads its values of x and res before it writes them to dst, so dst may be either of them in place
+    for (const ggml_tensor * src : { x, res }) {
+        if (ggml_cuda_tensors_overlap(add, src) && add->data != src->data) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(add, g)) {
+        return 0;
+    }
+
+    ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, sigmoid, mul, add);
+    return 2;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2860,6 +2905,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        if (int n = ggml_cuda_try_fuse_sigmoid_mul_add(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
