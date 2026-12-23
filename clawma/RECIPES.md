@@ -5,8 +5,9 @@
 - [Build](#build)
 - [Checkpoints](#checkpoints)
 - [Recipe A: fastest prefill (NVFP4 + BF16), frozen for clawma-0.1](#recipe-a-fastest-prefill-nvfp4--bf16-frozen-for-clawma-01)
-- [Recipe B: most accurate (Q4_K_XL)](#recipe-b-most-accurate-q4_k_xl)
+- [Recipe B: most accurate (Q4_K_XL), recommended](#recipe-b-most-accurate-q4_k_xl-recommended)
 - [Flags explained](#flags-explained)
+- [Configuration ledger](#configuration-ledger)
 - [Comparison: upstream llama.cpp, clawma-0.1 and HyperFlare](#comparison-upstream-llamacpp-clawma-01-and-hyperflare)
   - [Decode and concurrency](#decode-and-concurrency)
   - [Cold prefill](#cold-prefill)
@@ -73,21 +74,68 @@ For a single user use `-np 1 -c 65536`. Windows PowerShell: `$env:LLAMA_RAGGED=1
 
 This recipe trades accuracy for prefill speed: NVFP4 weights are measurably less accurate than Q4_K_XL (see [Accuracy](#accuracy)).
 
-## Recipe B: most accurate (Q4_K_XL)
+## Recipe B: most accurate (Q4_K_XL), recommended
 
-Same command with `-m $M/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`. Keep `--act-type bf16 -b 2048 -ub 2048` for faster prefill (KLD cost 1.09x the noise floor), or drop all three for logits identical to upstream.
+```
+M=/path/to/models
+LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 build/bin/llama-server \
+  -m  $M/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -md $M/mtp-Qwen4-35B-A3B-Q4_K.gguf \
+  --spec-type draft-mtp --spec-draft-n-max 3 \
+  --spec-draft-sampling probabilistic --backend-sampling \
+  --temp 1 --top-p 0.95 --top-k 20 --min-p 0 \
+  --spec-draft-vocab clawma/vocab-65536.json \
+  --act-type bf16 -b 4096 -ub 4096 \
+  -kvu -np 16 -c 262144 --load-mode none \
+  --chat-template-kwargs '{"preserve_thinking": true}' \
+  --host 127.0.0.1 --port 8080
+```
+
+- **Accuracy:** `--act-type bf16` costs a mean KLD of 1.09x the noise floor. Drop it and the batch flags for logits identical to upstream, at about 30% slower prefill.
+- **Build:** `--backend-sampling` needs the branch tip, not the `clawma-0.1` tag. The tag crashes with it under concurrency ([PATCHES.md](PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas)).
+- **Mostly code:** `--spec-draft-n-max 4` is 6% faster on code and 3% slower on prose.
+
+The probabilistic drafts and sampling were measured only with Recipe B ([qwen4/RESULTS.md](qwen4/RESULTS.md#sampling-and-probabilistic-drafts)). Recipe A keeps the settings it was frozen with.
 
 ## Flags explained
 
 | Flag | Why |
 |---|---|
 | `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` + `-kvu` | Ragged batching (PR #32337). All three together. The main concurrency win. |
-| `--spec-type draft-mtp --spec-draft-n-max 3` | MTP speculative decoding, 3 drafts. 3 to 6 drafts measure the same (SpeedBench C=1 107.3 to 107.8 per user); 7 drops to 100.1. Fixed length, no adaptive length (adaptive measured -22% at C=16). |
+| `--spec-type draft-mtp --spec-draft-n-max 3` | MTP speculative decoding, 3 drafts. With greedy drafts, 3 to 6 measure the same on code (SpeedBench C=1 107.3 to 107.8 per user) and 7 drops to 100.1. With probabilistic drafts, longer is faster on code but slower on prose, and 3 is the best balance. Fixed length, no adaptive length (adaptive measured -22% at C=16). |
+| `--spec-draft-sampling probabilistic` | Rejection sampling of the drafts. It keeps the target distribution and accepts more drafts than the default greedy match: +5% on code, +4% on prose, +1.9% in AgentPerf. |
+| `--backend-sampling` | Target sampling on the GPU. +4.6% end to end in AgentPerf; neutral on single-request code and prose. |
 | `--spec-draft-vocab clawma/vocab-65536.json` | Reduced draft LM head (PR #31031). Draft only; target output unchanged. |
-| `--act-type bf16 -b 2048 -ub 2048` | BF16 activations (PR #33975) with a larger physical batch for prefill. At the default `-ub 512` the gain is small. |
-| `-np 16 -c 262144` | 16 slots of 16k context each. |
+| `--act-type bf16 -b 2048 -ub 2048` | BF16 activations (PR #33975) with a larger physical batch for prefill. At the default `-ub 512` the gain is small. Recipe B uses `-b 4096 -ub 4096`: 4% faster prefill than 2048 and no measurable change elsewhere. |
+| `--load-mode none` | Loads the GGUF without memory-mapping, so the 10.7 GiB PLE table stays in RAM ([qwen4/SERVING.md](qwen4/SERVING.md#ple-tables-and-load-mode)). `--no-mmap` is not accepted. |
+| `-np 16 -c 262144` | 16 slots sharing one 262,144-token cache (`-kvu`). Each slot can use the whole context; the limit is the total across the active requests. |
 | `--chat-template-kwargs '{"preserve_thinking": true}'` | From the NVIDIA DGX Spark recipe for MTP. |
-| Sampling | Server defaults. Nothing forced in any measurement. |
+| `--temp 1 --top-p 0.95 --top-k 20 --min-p 0` | Qwen4 model-card sampling; the GGUF defaults differ only in `min-p 0.05`. The comparison below used the defaults. |
+
+## Configuration ledger
+
+Every setting tried on Qwen4-35B-A3B (Q4_K_XL unless the row says otherwise), with the measurement behind the decision. DGX Spark GB10, single runs (noise 1 to 4%). Patches are in [PATCHES.md](PATCHES.md).
+
+| Setting | Values tried | Measured effect | Decision |
+|---|---|---|---|
+| `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` + `-kvu` | on / off | SpeedBench C=4 aggregate +84%, C=16 +24% | on |
+| `--spec-draft-vocab` | none, 65,536 ids, 106,000 ids | single slot +20% and +13% | 65,536 |
+| Draft model | MTP Q4_K / Q8_0 / BF16, DFlash2 (RadixArk, incoai) | DFlash2 n=5: +13% single long output, -10% AgentPerf end to end; MTP precision does not change acceptance | MTP Q4_K ([qwen4/RESULTS.md](qwen4/RESULTS.md#draft-model-study)) |
+| Adaptive draft length | on / off | SpeedBench C=16 -22% | off |
+| `--spec-draft-sampling` | greedy, probabilistic | SpeedBench C=1 +5%, essays +4%, AgentPerf end to end +1.9% | probabilistic |
+| `--spec-draft-n-max` (probabilistic) | 2, 3, 4, 5 | code 99.0 / 106.4 / 112.9 / 115.9, prose 75.4 / 75.3 / 72.7 / 64.7 tok/s; greedy drafts flat from 3 to 6, 7 is -7% | 3 |
+| `--backend-sampling` | off, on | neutral on single-request code and prose, AgentPerf end to end +4.6% (decode +6.5%) | on |
+| `--min-p` | 0.05 (GGUF default), 0 | AgentPerf -0.5% (noise) | 0, the model card |
+| `--act-type` | f32, bf16 | 8k prefill +23% at `-ub 2048` (2,371 -> 2,907), +42% with the batch change from 512 (2,098 -> 2,969); AgentPerf end to end +8.1%; decode -2%; mean KLD 1.09x the noise floor | bf16 |
+| `-ub` with BF16 (`llama-bench` 8k) | 1024, 2048, 4096 | 3,353 / 3,551 / 3,594 tok/s; server 8k cold prefill 2,969 at 2048, 3,091 at 4096; nothing else measurable | 4096 (`-b 4096`) |
+| `--load-mode` | auto (mmap), none | keeps the 10.7 GiB PLE table in RAM under memory pressure; same speed (110 vs 107.8 tok/s) | none |
+| `-np` (always-on server) | 1, 2 | with 1 slot a 329-token title request delayed an essay by 4.9 s; with 2 both ran at about 104 tok/s | 2 (benchmarks use as many slots as streams) |
+| `-b` / `-ub` 8192 | 4096, 8192 | `llama-bench` 8k prefill 3,821 -> 3,757 (-1.7%), 16k 3,722 -> 3,670: twice the tokens per expert does not help the MoE matmuls | 4096 |
+| `--cache-ram` / `--ctx-checkpoints` | 8192 / 32 (defaults), 0 / 0 | 0 / 0: AgentPerf single 80.4 to 28.2 end-to-end, TTFT p50 434 to 3,920 ms, no prefix reuse at all | defaults |
+| Weights | UD-Q4_K_XL, NVFP4-HQ, NVIDIA NVFP4 (BF16 dense), NVFP4 experts + Q4_K / Q8_0 dense | NVFP4-HQ: server 8k prefill +5% (3,313 -> 3,477), `llama-bench` prefill +7%, decode +3%, mean KLD 0.036 -> 0.064; NVIDIA: decode 37 tok/s (BF16 dense); hybrids: prefill unchanged, KLD 0.083 to 0.101 | NVFP4-HQ ([qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2)) |
+| `GGML_CUDA_MMQ_PREC` (NVFP4 activations) | FP4 (default), q8 | q8: KLD 0.064 -> 0.045 on NVFP4-HQ but 8k prefill 4,235 -> 3,863 (-9%) | FP4 |
+| `GGML_CUDA_NVFP4_GROUPED` (build with `-DGGML_CUDA_NVFP4_GROUPED=ON`) | 0, 1 | server 8k prefill +1.8% (3,484 -> 3,547), `llama-bench` 8k +2.7%, decode unchanged, KLD 0.0645 -> 0.0636; about 6 GB more memory | 1 ([PATCHES.md](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts)) |
+| Client `maxTokens` (OpenClaw) | 8,192, 32,768 | at 8,192 an all-reasoning reply hit the limit and failed | 32,768 ([qwen4/SERVING.md](qwen4/SERVING.md#client-output-limit-maxtokens)) |
 
 ## Comparison: upstream llama.cpp, clawma-0.1 and HyperFlare
 
@@ -107,20 +155,51 @@ DGX Spark GB10, Qwen4-35B-A3B, single runs, default sampling. Upstream llama.cpp
 
 The Q4_K_XL + BF16 column was measured at `-ub 512` with 4 drafts, except C=16 (278.7), which is at `-ub 2048` with 3 drafts.
 
+Recipe B as written above, with probabilistic drafts and model-card sampling: SpeedBench C=1 111.2, C=4 193.2, C=16 306.0; AgentPerf single output 111.2, end to end 81.6, TTFT p50 411 ms; 4 parallel replays 114.5; cold 8k prefill 2,969. Those numbers are at `-b 2048 -ub 2048`; the 4096 batch above measured 107.0, 189.3, 308.8, 111.1, 81.9, 408 ms, 115.3 and 3,091. Where each gain comes from is in [qwen4/RESULTS.md](qwen4/RESULTS.md#where-the-gains-come-from).
+
+With the CUDA fusions of [PATCHES.md](PATCHES.md#7-fused-hc_post-and-the-next-hc_mix-norm) sections 7 to 9 (build `clawma-0.1-hc`, same flags), measured back to back against the build without them:
+- **Cold 8k prefill:** 3,075 → 3,193 tok/s (+3.8%).
+- **AgentPerf single, end to end:** 82.4 for both.
+- **SpeedBench C=1:** 107.0 → 107.8 per user.
+- **SpeedBench C=4:** 195.5 → 193.0.
+- **SpeedBench C=16:** 312.4 → 311.4.
+- **AgentPerf, 4 parallel replays:** 116.6, against 115.3 earlier.
+
+C=16 varies widely between runs: one run of the new build gave 259.5, and the back-to-back rerun gave 311.4. A `llama-bench` sweep of 16 to 256 tokens showed no slowdown at decode batch sizes.
+
+Adding section 10 (dense cuBLAS, build `clawma-0.1-hc2`, deployed), measured back to back against `clawma-0.1-hc`:
+- **Cold 8k prefill:** 3,170 → 3,313 tok/s (+4.5%).
+- **AgentPerf single, end to end:** 80.9 → 82.9.
+- **SpeedBench C=1:** 110.5 → 110.8 per user.
+
+Against the build of the morning (3,075), 8k server prefill is up 7.7%.
+
+NVFP4-HQ weights (sections 7 to 10, `clawma-0.1-hc2`) replaced Q4_K_XL in the service: cold 8k prefill 3,313 -> 3,477 (+5%), AgentPerf single 82.9 -> 81.0 end to end, 4 parallel replays 116.6 -> 118.9, SpeedBench C=1 109.1, C=4 192.0, C=16 305.5 (all within noise). Mean KLD against BF16 rises from 0.036 to 0.064 (accepted).
+
+Adding section 11 (grouped NVFP4 expert GEMM, build `clawma-0.1-grp` with `GGML_CUDA_NVFP4_GROUPED=1`, deployed), measured back to back against `clawma-0.1-hc2` on NVFP4-HQ:
+- **Cold 8k prefill:** 3,484 -> 3,547 tok/s (+1.8%).
+- **AgentPerf single, end to end:** 80.7 -> 79.9 (noise).
+- **SpeedBench C=1:** 108.5 -> 108.2 per user.
+
 ### Cold prefill
 
 8,192-token prompt, concurrency 1, through the server (prompt length divided by TTFT p50):
 
-| Configuration | tok/s | Share of HyperFlare |
+| Configuration | tok/s | Share of HyperFlare 0.7.9 |
 |---|---|---|
-| Upstream llama.cpp, Q4_K_XL | 2,006 | 29% |
-| clawma-0.1, Q4_K_XL, default batch | 2,098 | 31% |
-| clawma-0.1, Q4_K_XL, `-ub 2048` | 2,371 | 35% |
-| clawma-0.1, Q4_K_XL + BF16, `-ub 2048` | 2,907 | 43% |
-| clawma-0.1, Q4_K_XL + BF16, `-ub 4096` | 3,097 | 45% |
-| clawma-0.1, NVFP4, `-ub 2048` | 1,776 | 26% |
-| **clawma-0.1, Recipe A (NVFP4 + BF16, `-ub 2048`)** | **3,406** | **50%** |
-| HyperFlare (NVFP4, MTP) | 6,829 | 100% |
+| Upstream llama.cpp, Q4_K_XL | 2,006 | 28% |
+| clawma-0.1, Q4_K_XL, default batch | 2,098 | 29% |
+| clawma-0.1, Q4_K_XL, `-ub 2048` | 2,371 | 33% |
+| clawma-0.1, Q4_K_XL + BF16, `-ub 2048` | 2,907 | 40% |
+| clawma-0.1, Q4_K_XL + BF16, `-ub 4096` | 3,097 | 43% |
+| clawma-0.1-hc, Recipe B with the CUDA fusions (sections 7 to 9 of [PATCHES.md](PATCHES.md)) | 3,193 | 44% |
+| clawma-0.1-hc2, Recipe B with sections 7 to 10 | 3,313 | 46% |
+| clawma-0.1, NVFP4, `-ub 2048` | 1,776 | 25% |
+| clawma-0.1, Recipe A (NVFP4 + BF16, `-ub 2048`) | 3,406 | 47% |
+| clawma-0.1-hc2, Recipe B on NVFP4-HQ (back to back with the next row) | 3,484 | 48% |
+| **clawma-0.1-grp, Recipe B on NVFP4-HQ with section 11 (deployed)** | **3,547** | **49%** |
+| HyperFlare 0.7.7, core exported from the community NVFP4 checkpoint | 6,829 | 95% |
+| HyperFlare 0.7.9, FP4-Local (TTFT p50 1,141 ms on 8,214 tokens) | 7,197 | 100% |
 
 ### Accuracy
 
