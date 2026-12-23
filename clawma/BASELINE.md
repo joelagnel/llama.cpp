@@ -1,5 +1,7 @@
 # Clawma.cpp baseline: what is measured, and where the time goes
 
+The baseline measured before and at clawma-0.1, kept as history. For the current release (clawma-0.3) see [RELEASE.md](RELEASE.md).
+
 ## Table of Contents
 
 - [Setup](#setup)

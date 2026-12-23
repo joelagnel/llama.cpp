@@ -1,5 +1,7 @@
 # Running Clawma.cpp
 
+Superseded: this guide predates clawma-0.1 and is kept as it was written, apart from the removal of `LLAMA_RS_REPLAY=1`, which has no effect. For the current release (clawma-0.3) use [RECIPES.md](RECIPES.md) and [RELEASE.md](RELEASE.md).
+
 Clawma.cpp is llama.cpp (master `06a0bf671` plus the commits in this tree) tuned for Qwen4-35B-A3B with MTP speculative decoding on a DGX Spark (GB10, CUDA, aarch64). Numbers below were measured on that machine, not on N1X, and are single runs.
 
 ## Branches
@@ -33,7 +35,7 @@ cmake --build build -j --target llama-server llama-perplexity llama-bench
 
 ```
 M=/path/to/models
-LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 build/bin/llama-server \
+LLAMA_RAGGED=1 build/bin/llama-server \
   -m $M/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   -md $M/mtp-Qwen4-35B-A3B-Q4_K.gguf \
   --spec-type draft-mtp --spec-draft-n-max 3 \
@@ -42,9 +44,9 @@ LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 build/bin/llama-server \
   --chat-template-kwargs '{"preserve_thinking": true}' --host 127.0.0.1 --port 8080
 ```
 
-- Windows PowerShell: set the variables first, `$env:LLAMA_RAGGED=1; $env:LLAMA_RS_REPLAY=1`, then run `build\bin\llama-server.exe` with the same flags; use `-m` and `-md` paths in your own model directory.
+- Windows PowerShell: set the variables first, `$env:LLAMA_RAGGED=1`, then run `build\bin\llama-server.exe` with the same flags; use `-m` and `-md` paths in your own model directory.
 - `-np 1 -c 65536` for single-user use; `-np 16 -c 262144` for concurrency.
-- `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1 -kvu` turn on ragged batching. Keep all three together.
+- `LLAMA_RAGGED=1` and `-kvu` turn on ragged batching. Keep both together.
 - `--spec-draft-vocab` takes the trimmed draft vocabulary (`clawma/vocab-65536.json`; `vocab-106000.json` is the larger list). The lists were partly built from SpeedBench coding prompts, so the SpeedBench gain is workload-specific.
 - Draft count: 3 to 6 plateau (SpeedBench C=1 107.3-107.8 per user), 7 is lower. Default sampling.
 - Prefill: on `bf16` add `--act-type bf16 -b 2048 -ub 2048` (cold 8k prefill 2,371 -> 2,907 tok/s; 3,097 at 4096).

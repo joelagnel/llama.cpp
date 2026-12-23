@@ -2,28 +2,145 @@
 
 ## Table of Contents
 
-- [Unreleased](#unreleased)
-- [clawma-0.2 (2026-12-23)](#clawma-02-2026-12-23)
+- [clawma-0.3 (2026-12-23)](#clawma-03-2026-12-23)
   - [Highlights](#highlights)
-  - [Changes since clawma-0.1](#changes-since-clawma-01)
+  - [Changes since clawma-0.2](#changes-since-clawma-02)
   - [Recommended configuration](#recommended-configuration)
   - [Performance](#performance)
   - [Accuracy](#accuracy)
   - [Hardware scope](#hardware-scope)
   - [Known issues and open items](#known-issues-and-open-items)
+  - [Next](#next)
+- [clawma-0.2 (2026-12-23)](#clawma-02-2026-12-23)
+  - [Highlights](#highlights-1)
+  - [Changes since clawma-0.1](#changes-since-clawma-01)
+  - [Recommended configuration](#recommended-configuration-1)
+  - [Performance](#performance-1)
+  - [Accuracy](#accuracy-1)
+  - [Hardware scope](#hardware-scope-1)
+  - [Known issues and open items](#known-issues-and-open-items-1)
 - [clawma-0.1 (2026-12-22)](#clawma-01-2026-12-22)
 
-## Unreleased
+## clawma-0.3 (2026-12-23)
 
-On top of clawma-0.2, on the `clawma-0.1` branch:
+Base: llama.cpp master `06a0bf671` (2026-12-22), unchanged from clawma-0.1. clawma-0.2 plus [PATCHES.md](PATCHES.md) sections 12 to 17 and 19, and a fix for `--cpu-moe` (section 18 was dropped after an A/B). Branch `clawma-0.1` on github.com/joelagnel/llama.cpp, tag `clawma-0.3`. DGX Spark (GB10), Qwen4-35B-A3B.
 
-- Overlapped loads in the fused hc_up matmul ([PATCHES.md 12](PATCHES.md#12-overlapped-loads-in-the-fused-hc_up-matmul)): the kernel is 14% faster.
-- Optional cache of the converted dense weights of the cuBLAS path, `GGML_CUDA_DENSE_WEIGHT_CACHE=1` ([PATCHES.md 13](PATCHES.md#13-cache-of-the-converted-weights-of-the-cublas-path)), about 6 GB of memory.
-- Together: cold 8k server prefill 3,524 -> 3,647 tok/s (+3.5%), 51% of HyperFlare 0.7.9; decode and accuracy unchanged.
-- Single-pass hyper-connection step ([PATCHES.md 14](PATCHES.md#14-single-pass-hyper-connection-step)): the normed streams are never written. Cold 8k server prefill 3,655 -> 3,771 tok/s (+3.2%), 52% of HyperFlare 0.7.9; decode unchanged; mean KLD against BF16 0.0636 -> 0.0644, within its error.
-- The section 13 cache keys entries by the converted type, so F16 and BF16 copies of one weight cannot collide.
-- Opt-in MXFP8 dense matmuls, `GGML_CUDA_DENSE_MXFP8=1` ([PATCHES.md 15](PATCHES.md#15-mxfp8-dense-matmuls-opt-in)): cold 8k server prefill 3,759 -> 3,926 tok/s (+4.4%), 55% of HyperFlare 0.7.9; mean KLD against BF16 0.0644 -> 0.0755. Deployed on 2026-12-23; the AA battery is still to be run with it.
-- Opt-in grouped MXFP8 GEMM for the Q8_0 and Q6_K experts, `GGML_CUDA_MXFP8_GROUPED=1`, with the MoE weighted reduction read straight from its rows ([PATCHES.md 16](PATCHES.md#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in) and [17](PATCHES.md#17-moe-weighted-reduction-fused-into-the-grouped-gemm)): cold 8k server prefill 3,913 -> 4,152 tok/s (+6.1%), 58% of HyperFlare 0.7.9; mean KLD against BF16 0.0755 -> 0.0781.
+### Highlights
+
+- Cold 8k prefill through the server: 3,547 tok/s (clawma-0.2) -> **4,359 tok/s** (+23%, across sessions; each step below was measured back to back). In one session with HyperFlare 0.7.9: 4,240 against 7,244 tok/s (59%).
+- HyperFlare 0.7.9 is still ahead on every measure, by 4% (AgentPerf output rate) to 41% (prefill); see [Performance](#performance). Against upstream llama.cpp, clawma-0.3 prefills 2.1x faster and decodes 19% faster at C=1.
+- Seven CUDA changes for prefill: overlapped loads in the fused hc_up matmul, a cache of the converted dense weights, a single-pass hyper-connection step, MXFP8 dense matmuls, a grouped MXFP8 GEMM for the Q8_0 and Q6_K experts with the MoE weighted reduction fused into it (one commit), and the conv-state fusion working with BF16 activations. Plus a fix for stale expert weights in the grouped GEMMs with `--cpu-moe`.
+- Recipe B as served now runs NVFP4-HQ with every new switch on: `GGML_CUDA_DENSE_WEIGHT_CACHE=1 GGML_CUDA_DENSE_MXFP8=1 GGML_CUDA_MXFP8_GROUPED=1` next to `GGML_CUDA_NVFP4_GROUPED=1`.
+- Decode unchanged. Mean KLD against BF16 0.0636 -> 0.0781. Q4_K_XL stays the most accurate option (0.036).
+
+### Changes since clawma-0.2
+
+| Commit | Change | Effect on the Spark | Details |
+|---|---|---|---|
+| `ggml-cuda : overlap the loads of the fused hc_up matmul with its mma` | Register prefetch, `ldmatrix` and `cp.async` in the fused hc_up matmul of section 8 | kernel 778 -> 671 us at 4,096 tokens (-14%), same arithmetic; against its revert, `llama-bench` 4k and 8k +0.8% (4 interleaved rounds, ahead in all 8 pairs) | [PATCHES.md 12](PATCHES.md#12-overlapped-loads-in-the-fused-hc_up-matmul) |
+| `ggml-cuda : optional cache of the converted weights of the cuBLAS matmul path` | `GGML_CUDA_DENSE_WEIGHT_CACHE=1` keeps the BF16 copies the cuBLAS path converts (about 6 GB), keyed by the converted type | with 12: server 8k prefill +3.5% (3,524 -> 3,647), identical perplexity | [PATCHES.md 13](PATCHES.md#13-cache-of-the-converted-weights-of-the-cublas-path) |
+| `ggml-cuda : single-pass hyper-connection step for qwen4exp prefill` | The combine, the norm statistics and the down/inject matmul in one pass; the normed streams are never written (always on) | server 8k prefill +3.2% (3,655 -> 3,771); mean KLD 0.0636 -> 0.0644, within its error | [PATCHES.md 14](PATCHES.md#14-single-pass-hyper-connection-step) |
+| `ggml-cuda : optional MXFP8 cuBLASLt path for dense matmuls of weights` | `GGML_CUDA_DENSE_MXFP8=1`: block-scaled MXFP8 cuBLASLt GEMMs for the dense matmuls (Blackwell) | server 8k prefill +4.4% (3,759 -> 3,926); mean KLD 0.0644 -> 0.0755 | [PATCHES.md 15](PATCHES.md#15-mxfp8-dense-matmuls-opt-in) |
+| `ggml-cuda : grouped MXFP8 GEMM for the other expert weight types (opt-in)` | `GGML_CUDA_MXFP8_GROUPED=1`: the Q8_0 and Q6_K experts on the CUTLASS grouped GEMM as MXFP8, with the MoE weighted reduction reading the GEMM rows directly (the MUL_MAT_ID result is never written); the MXFP8 block quantizer moves to `mxfp8.cuh` | server 8k prefill +6.1% (3,913 -> 4,152); mean KLD 0.0755 -> 0.0781 | [PATCHES.md 16](PATCHES.md#16-grouped-mxfp8-gemm-for-the-other-expert-weights-opt-in), [17](PATCHES.md#17-moe-weighted-reduction-fused-into-the-grouped-gemm) |
+| `ggml-cuda : load the expert rows of the fused MoE reduction together` | The reduction of 17 loads the rows of up to 8 slots before summing them, in the same order | 0.96 -> 0.68 ms per call; `llama-bench` within noise; results unchanged | [PATCHES.md 18](PATCHES.md#18-loads-of-the-fused-moe-reduction-in-flight-together) |
+| `tests : expert weights in a compute buffer for the grouped GEMMs`, `ggml-cuda : fix stale expert weights in the grouped GEMMs with --cpu-moe` | Fix: the grouped NVFP4 and MXFP8 GEMMs cached converted weights by address, so expert weights the scheduler copies into a compute buffer (`--cpu-moe`) were served stale and perplexity was nan. They now take the grouped path only for weights buffers | none with all weights on the GPU; `--cpu-moe` perplexity 5.87 instead of nan (RTX PRO 6000) | [PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
+| `tests : cover the BF16 conv state + ssm_conv + silu graph`, `ggml-cuda : fuse the conv state with BF16 activations` | The conv-state fusion (cast, concat, store, `ssm_conv`, SILU) now fires with `--act-type bf16`, in both the plain and the replay graph (always on) | server 8k prefill +6.9% (4,078 -> 4,359); bit-exact | [PATCHES.md 19](PATCHES.md#19-conv-state-fused-with-bf16-activations) |
+
+Configuration changes, each with its measurement in the [configuration ledger](RECIPES.md#configuration-ledger):
+
+- `GGML_CUDA_DENSE_WEIGHT_CACHE=1`, `GGML_CUDA_DENSE_MXFP8=1` and `GGML_CUDA_MXFP8_GROUPED=1` added to the environment of Recipe B.
+- `LLAMA_RS_REPLAY=1` removed from every command. Correction to the clawma-0.1 and clawma-0.2 notes: nothing reads it (it appears only in a code comment), so it never had an effect. The recurrent-state replay that rollback needs is on whenever MTP drafting is on. As a result `llama-bench` (no MTP) and the server build different conv-state graphs, and a prefill change in the conv state can measure differently in the two: section 19 gains +6.9% in the server and +3.0% to +3.7% in `llama-bench`.
+
+Rejected after measurement, recorded in [PATCHES.md](PATCHES.md#inventory): the fused hc_up matmul reading the cached BF16 weights, padded cuBLAS output rows for the hc down/inject matmul, NVFP4 expert down weights on the grouped GEMM, the first version of section 14 (-0.5% to -1.3%), the grouped MXFP8 down projection with a scatter epilogue (+0.1% to +0.7%, superseded by 17), MXFP8 dense matmuls without src1 reuse (superseded), and section 18, the reduction of 17 with its loads in flight together (0.96 -> 0.68 ms per call, but 0.0% and -0.1% end to end in 4 interleaved rounds). The quantizer move, the grouped MXFP8 GEMM and the fused reduction are squashed into one commit.
+
+### Recommended configuration
+
+Build with CUTLASS (a CUTLASS 3.x or 4.x source tree; it is needed for sections 11, 16 and 17):
+
+```
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a-real \
+  -DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=/path/to/cutlass
+cmake --build build -j --target llama-server llama-bench llama-perplexity
+```
+
+Without CUTLASS the build works, the grouped switches are ignored and the experts run on MMQ. `GGML_CUDA_DENSE_MXFP8` needs Blackwell and cuBLASLt 12.8 or newer.
+
+Run Recipe B on NVFP4-HQ (`hf download michaelw9999/Qwen4-35B-A3B-NVFP4-GGUF Qwen4-35B-A3B-NVFP4-HQ.gguf`) with `LLAMA_RAGGED=1 GGML_CUDA_NVFP4_GROUPED=1 GGML_CUDA_DENSE_WEIGHT_CACHE=1 GGML_CUDA_DENSE_MXFP8=1 GGML_CUDA_MXFP8_GROUPED=1`; the full command is in [RECIPES.md](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended) and, for an always-on provider, [qwen4/SERVING.md](qwen4/SERVING.md#server-settings). For the best accuracy, use UD-Q4_K_XL with only `LLAMA_RAGGED=1` (7% lower prefill than NVFP4-HQ at clawma-0.2; not re-measured with sections 15 to 19).
+
+### Performance
+
+DGX Spark, single runs (noise 1 to 4%). Cold prefill is an 8,192-token prompt at concurrency 1, prompt length divided by TTFT p50. Each step was measured back to back against the one before it.
+
+| Build | Change | Cold 8k prefill, tok/s | Share of HyperFlare 0.7.9 (7,197) |
+|---|---|---|---|
+| clawma-0.2 | NVFP4-HQ, section 11 | 3,547 | 49% |
+| hc3 | + sections 12 and 13 | 3,647 | 51% |
+| hc5 | + section 14 | 3,771 | 52% |
+| mx | + `GGML_CUDA_DENSE_MXFP8=1` (section 15) | 3,926 (rerun 3,913) | 55% |
+| gmx | + `GGML_CUDA_MXFP8_GROUPED=1` (sections 16 and 17) | 4,152 | 58% |
+| gmx + 18 | + section 18 (dropped from the release, see below), back to back with the next row | 4,078 | 57% |
+| **clawma-0.3** | + section 19 (measured with 18) | **4,359** | **61%** |
+
+- `llama-bench` 8k prefill (NVFP4-HQ, BF16, `-ub 4096`), two interleaved rounds: 5,177 / 5,180 tok/s after section 17, 5,345 / 5,346 after section 19.
+- Decode and agent traffic: sections 16 and 17 back to back, AgentPerf single end to end 83.3 -> 84.7 tok/s and SpeedBench C=1 108.2 -> 108.6 per user; section 19 back to back, AgentPerf 80.7 -> 84.9 (the baseline arm ran low; treat as noise) and SpeedBench C=1 107.2 -> 108.4. Sections 12 to 15 and 18 left decode unchanged ([PATCHES.md](PATCHES.md#summary)).
+- Section 18 against its revert, 4 interleaved `llama-bench` rounds: 4k 5,499 vs 5,503 tok/s (-0.1%), 8k 5,352 vs 5,352 (0.0%). The faster reduction kernel does not show end to end, so the release leaves it out. Section 12 against its revert in the same way: +0.8% at 4k and 8k, kept.
+
+Same session, same clients, against HyperFlare 0.7.9 and the earlier upstream run ([RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079) has the setup):
+
+| Test | Upstream llama.cpp `6a72ead81`, UD-Q4_K_XL (earlier session) | clawma-0.3, Recipe B | HyperFlare 0.7.9, FP4-Local `gb10` core | clawma-0.3 as a share of HyperFlare |
+|---|---|---|---|---|
+| SpeedBench C=1, per user tok/s | 91.3 | 109.0 | 150.9 | 72% |
+| SpeedBench C=1, TTFT p50 | not recorded | 256 ms | 87 ms | |
+| SpeedBench C=4, aggregate tok/s | 91.4 | 190.0 | 280.2 | 68% |
+| SpeedBench C=16, aggregate tok/s | 218.1 | 302.7 | 503.6 | 60% |
+| AgentPerf single, output tok/s | 94.9 | 106.6 | 110.8 | 96% |
+| AgentPerf single, end-to-end tok/s | 67.2 | 81.0 | 95.7 | 85% |
+| AgentPerf single, TTFT p50 | 446 ms | 420 ms | 244 ms | |
+| AgentPerf 4 parallel replays, aggregate tok/s | 94.8 | 119.2 | 155.7 | 77% |
+| Cold 8k prefill, tok/s | 2,006 | 4,240 | 7,244 | 59% |
+
+The HyperFlare decode and agent numbers in the clawma-0.2 table below are from flare 0.7.7 with a core exported from the community checkpoint and do not compare with these: on the `gb10` core HyperFlare accepts about 1.6x more drafted tokens per verify round.
+
+### Accuracy
+
+wikitext-2 test, 12 x 2,048 tokens, KL divergence against the BF16 reference ([qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2)):
+
+| Configuration | Mean KLD | Same top token | PPL ratio |
+|---|---|---|---|
+| clawma-0.2, NVFP4-HQ (sections 12 and 13 do not change it) | 0.0636 | 90.20% | 1.0048 |
+| + section 14 | 0.0644 | 90.32% | 1.0039 |
+| + `GGML_CUDA_DENSE_MXFP8=1` | 0.0755 | 89.47% | 1.0014 |
+| + `GGML_CUDA_MXFP8_GROUPED=1` (clawma-0.3, deployed; section 19 does not change it) | 0.0781 | 89.13% | 1.0076 |
+| clawma-0.3 deployed configuration on an RTX PRO 6000 | 0.0761 | | |
+| UD-Q4_K_XL, clawma-0.2 build | 0.036 | | |
+
+AA Deployment Accuracy Battery v3.2, standard profile, for the deployed configuration: overall GREEN, run on an RTX PRO 6000 with the Spark's flags. Stage 0: KL all, net of the BF16 floor, 0.037, same top token 92.7%. Stage 1: IFBench 45.8% (BF16 48.3%), BFCL 96% (98.5%), Omniscience, Terminal-Bench (8/8), verbosity (0.82x) and validity (303/303) all GREEN; HLE not run. Details in [qwen4/RESULTS.md](qwen4/RESULTS.md#aa-deployment-accuracy-battery).
+
+NVIDIA's NVFP4 conversion (Recipe A) is frozen at its clawma-0.1 settings and was not re-measured.
+
+### Hardware scope
+
+All performance numbers are from GB10.
+
+- sm_120 (RTX PRO 6000 Blackwell, RTX 5090) builds with `-DCMAKE_CUDA_ARCHITECTURES=120a-real` and takes the same paths. It was checked on an RTX PRO 6000 for correctness and KLD only.
+- Sections 12 and 14 use BF16 `mma.sync` (Ampere or newer) and only fire for hyper-connection (qwen4exp) models.
+- Section 13 caches what the cuBLAS path of section 10 converts, so it only acts where section 10 does (sm_12x).
+- Section 15 needs Blackwell (block-scaled FP8 MMA) and cuBLASLt 12.8 or newer.
+- Sections 16 to 18 use the CUTLASS sm_120 grouped GEMM of section 11: sm_120/121 only, CUTLASS build.
+- Section 19 is a CUDA kernel for GDN models with BF16 activations.
+
+### Known issues and open items
+
+- **TBD, section 10:** the 2,048-token threshold of the dense cuBLAS path is still a heuristic tuned on GB10, to be replaced by a cost-based rule before any upstream submission.
+- `test-backend-ops -o MUL_MAT` aborts with "misaligned address" after 2,805 cases. It predates sections 7 to 19 and is not investigated yet.
+- The first request after a start is slower, because the converted weights are built on first use: a cold 8k probe measured 2,748 tok/s first, then about 4,510.
+- Memory on GB10: the 35.4 GiB model, plus about 6 GB of repacked NVFP4 experts, about 6 GB of BF16 dense weights, about 3 GB of MXFP8 dense weights, about 10.7 GB of MXFP8 down experts, plus the KV cache.
+- The performance of sections 15 to 19 was measured on GB10 only.
+- `LLAMA_RS_REPLAY=1`, set in the clawma-0.1 and clawma-0.2 commands, has no effect ([Changes since clawma-0.2](#changes-since-clawma-02)).
+
+### Next
+
+Not in the tag: splitting the GDN value slices, tuning of the hyper-connection kernels, and more tile variants for the grouped GEMM. The larger remaining gap is decode: a HyperFlare verify round takes about 25 ms against about 32 ms for Clawma, and it drafts up to 7 tokens against 3, so a cheaper verify step (one CUDA graph per forward, a W4A16 expert path for decode) comes before deeper drafts.
 
 ## clawma-0.2 (2026-12-23)
 
@@ -40,13 +157,13 @@ Base: llama.cpp master `06a0bf671` (2026-12-22), unchanged from clawma-0.1. Bran
 
 | Commit | Change | Effect on the Spark | Details |
 |---|---|---|---|
-| `0094012df` | Rebuild a graph arena when the backend samplers hold another graph's inputs | `--backend-sampling` no longer crashes with two or more concurrent requests | [PATCHES.md 6](PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas) |
-| `9e56533fd` | Set `kv_unified` before the ragged ubatch check reads it | ragged batching is applied as configured | [PATCHES.md 6](PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas) |
-| `553be222e` | Fuse the hc_post combine with the next hc_mix norm | 8k prefill +1.5% to +3.3%, bit-identical | [PATCHES.md 7](PATCHES.md#7-fused-hc_post-and-the-next-hc_mix-norm) |
-| `1d1d0a6f3` | Fuse the hc_up matmul into the gated HC_PRE (64+ tokens) | +1.2% to +1.6% on top of 7 | [PATCHES.md 8](PATCHES.md#8-fused-hc_up-matmul-and-gated-hc_pre) |
-| `ae64849ad` | Coalesced concat along dim 0 of a transposed source | +1.2% to +2.2%; 7 to 9 together +6.0% (8k) | [PATCHES.md 9](PATCHES.md#9-coalesced-concat-of-a-transposed-source) |
-| `bbb22d7a5` | **TBD:** cuBLAS for dense quantized matmuls of 2,048+ tokens on sm_12x | +4.8% to +5.8%; server +4.5% | [PATCHES.md 10](PATCHES.md#10-tbd-cublas-for-large-dense-quantized-matmuls) |
-| `3c6052f17`, `fd6ba3059`, `abe3f6297`, `b0b5bde0a` | CUTLASS grouped GEMM for the NVFP4 expert gate/up matmuls (opt-in) | NVFP4-HQ: server +1.8%, `llama-bench` +2.7% | [PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
+| `90a6e9c40` | Rebuild a graph arena when the backend samplers hold another graph's inputs | `--backend-sampling` no longer crashes with two or more concurrent requests | [PATCHES.md 6](PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas) |
+| `961acaf12` | Set `kv_unified` before the ragged ubatch check reads it | ragged batching is applied as configured | [PATCHES.md 6](PATCHES.md#6-fixes-for-backend-sampling-with-graph-arenas) |
+| `f1e3d6b69` | Fuse the hc_post combine with the next hc_mix norm | 8k prefill +1.5% to +3.3%, bit-identical | [PATCHES.md 7](PATCHES.md#7-fused-hc_post-and-the-next-hc_mix-norm) |
+| `c9d48535c` | Fuse the hc_up matmul into the gated HC_PRE (64+ tokens) | +1.2% to +1.6% on top of 7 | [PATCHES.md 8](PATCHES.md#8-fused-hc_up-matmul-and-gated-hc_pre) |
+| `5800fa40d` | Coalesced concat along dim 0 of a transposed source | +1.2% to +2.2%; 7 to 9 together +6.0% (8k) | [PATCHES.md 9](PATCHES.md#9-coalesced-concat-of-a-transposed-source) |
+| `69bfdbe96` | **TBD:** cuBLAS for dense quantized matmuls of 2,048+ tokens on sm_12x | +4.8% to +5.8%; server +4.5% | [PATCHES.md 10](PATCHES.md#10-tbd-cublas-for-large-dense-quantized-matmuls) |
+| `44dd01b61`, `4f60e250e`, `07bd1d3b2`, `2a2f8bcaf` | CUTLASS grouped GEMM for the NVFP4 expert gate/up matmuls (opt-in) | NVFP4-HQ: server +1.8%, `llama-bench` +2.7% | [PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts) |
 
 Configuration changes, each with its measurement in the [configuration ledger](RECIPES.md#configuration-ledger):
 
@@ -82,7 +199,7 @@ DGX Spark, single runs (noise 1 to 4%). Cold prefill is an 8,192-token prompt at
 | AgentPerf single, end to end | 67.2 | 75.4 | 79.9 | 95.1 |
 | AgentPerf 4 parallel replays, aggregate | 94.8 | 100.5 | 118.9 | 163.9 |
 
-clawma-0.2 C=4, C=16 and the 4-replay run were measured with section 10 only (build `clawma-0.1-hc2`); section 11 changes prefill only. HyperFlare columns other than prefill are flare 0.7.8. Full tables: [RECIPES.md](RECIPES.md#comparison-upstream-llamacpp-clawma-01-and-hyperflare) and [qwen4/RESULTS.md](qwen4/RESULTS.md).
+clawma-0.2 C=4, C=16 and the 4-replay run were measured with section 10 only (build `clawma-0.1-hc2`); section 11 changes prefill only. HyperFlare columns other than prefill are flare 0.7.8. Full tables: [RECIPES.md](RECIPES.md#earlier-comparison-upstream-llamacpp-clawma-01-and-hyperflare-077) and [qwen4/RESULTS.md](qwen4/RESULTS.md).
 
 ### Accuracy
 

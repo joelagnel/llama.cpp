@@ -20,18 +20,18 @@ It is not a product fork. When an optimization is merged upstream, the Clawma co
 
 ## How the tree tracks upstream
 
-- Each release branch (`clawma-0.1`, `clawma-0.2`, ...) is upstream master at a named commit plus a linear stack of patches, grouped one upstream PR or one Clawma change per group, so any group can be dropped or bisected.
+- The release branch (`clawma-0.1`, with tags `clawma-0.1`, `clawma-0.2` and `clawma-0.3`) is upstream master at a named commit plus a linear stack of patches, grouped one upstream PR or one Clawma change per group, so any group can be dropped or bisected.
 - To move to a new master: rebase the stack, drop groups that upstream merged (check with `git log --grep "#<PR>"` on the new master), rerun the full suite and the accuracy check on the result, and record both in the release notes.
 - The base commit is in [PATCHES.md](PATCHES.md). Numbers measured on an older base stay labelled with that base.
 
 ## Sources of optimizations
 
 1. **Out-of-tree upstream PRs.** Open ggml-org/llama.cpp PRs that help the target models (so far: ragged batching #32337, graph arenas #31156, reduced draft LM head #31031, BF16 activations #33975). They are cherry-picked with the original author credited and ported to models the PR predates.
-2. **Kernel work.** New or faster CUDA kernels, including ideas and code from FlashInfer (attention, sampling, MoE routing) and CUTLASS (grouped and block-scaled GEMM, NVFP4 and MXFP8 tensor-core paths). A kernel is only carried when it wins end to end; a faster kernel whose surrounding passes cost as much as it saves is a dead end (the CUTLASS grouped GEMM in [DEADENDS.md](DEADENDS.md) is the example).
+2. **Kernel work.** New or faster CUDA kernels, including ideas and code from FlashInfer (attention, sampling, MoE routing) and CUTLASS (grouped and block-scaled GEMM, NVFP4 and MXFP8 tensor-core paths). A kernel is only carried when it wins end to end; a faster kernel whose surrounding passes cost as much as it saves is a dead end (the first CUTLASS grouped GEMM in [DEADENDS.md](DEADENDS.md) is the example; it was carried once the passes around it shrank, [PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts)).
 3. **Graph and scheduler changes.** Fusions, batching, CUDA-graph reuse, fewer host round trips.
 4. **Recipes.** Checkpoint, quantization, draft and batch settings. These change no code but are measured the same way.
 
-The current targets come from the profile, not from guesses: cold prefill is 50% of the reference engine at best, and SpeedBench at concurrency 16 is 85%. [BASELINE.md](BASELINE.md) breaks the prefill gap down by op class, and the design notes there name the next candidates (fused hyper-connection pairs, fused MoE FFN, gated-delta-net GEMM with fused norm and quantize).
+The current targets come from the profile, not from guesses: measured in one session, clawma-0.3 reaches 59% of HyperFlare 0.7.9's cold prefill (4,240 against 7,244 tok/s), 72% of its C=1 decode and 60% of its C=16 throughput ([RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079)). [BASELINE.md](BASELINE.md) breaks the prefill gap of the older base down by op class; [RELEASE.md](RELEASE.md#next) and the [PATCHES.md candidates](PATCHES.md#candidates-not-applied) name the next ones.
 
 ## The loop for one change
 
@@ -58,7 +58,7 @@ Each commit message has:
 - a **Performance** block: SpeedBench (C=1, 4, 16), AA AgentPerf (single and 4 parallel replays), cold 8k prefill, with the hardware, model, recipe and whether the numbers are per commit or for the whole stack;
 - an **Accuracy** block: perplexity ratio and mean, 99.9th-percentile and maximum KLD, same-top-token rate, against the named reference.
 
-For clawma-0.1, full suites were run per stack, not per commit; the commit messages say so.
+For clawma-0.1, full suites were run per stack, not per commit; the commit messages say so. From clawma-0.2 on, each CUDA change also has its own back-to-back server measurement (cold 8k prefill, AgentPerf single, SpeedBench C=1) in [PATCHES.md](PATCHES.md).
 
 ## Getting changes upstream
 
@@ -72,4 +72,4 @@ llama.cpp is MIT. FlashInfer and CUTLASS are Apache-2.0 and BSD-3-Clause respect
 
 ## Releases
 
-A release is a branch `clawma-X.Y` with: the base commit, [PATCHES.md](PATCHES.md) (every patch, its PR and its measured effect), [RECIPES.md](RECIPES.md) (frozen run commands and the comparison table) and the full-suite and accuracy results for its recipes.
+A release is a tag `clawma-X.Y` with: the base commit, [PATCHES.md](PATCHES.md) (every patch, its PR and its measured effect), [RECIPES.md](RECIPES.md) (frozen run commands and the comparison table) and the full-suite and accuracy results for its recipes.

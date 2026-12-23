@@ -21,7 +21,7 @@ Three server phases, each a fresh server so slot counts match the workload:
 | P2 | `-np 16 -c 262144` | SpeedBench coding at concurrency 4 and 16: 64 requests after 4 warmups each |
 | P3 | `-np 4 -c 262144` (65,536 tokens per slot) | AgentPerf, four replay processes in parallel, each with its own cache namespace |
 
-Add `-kvu` (and `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` for ragged batching) through the flags and environment arguments. A new baseline run for a different build uses the same phases, so results compare directly.
+Add `-kvu` (and `LLAMA_RAGGED=1` for ragged batching) through the flags and environment arguments. To measure Recipe B as deployed with clawma-0.3, point `$CLAWMA_MODEL` at the NVFP4-HQ GGUF and pass its environment and flags the same way ([RECIPES.md](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended)). A new baseline run for a different build uses the same phases, so results compare directly.
 
 SpeedBench coding (AIPerf 0.12.0):
 
@@ -69,7 +69,7 @@ Interpretation: [AGENTS.md](AGENTS.md#accuracy-gates). Noise floor for this mode
 
 ## Weight-format study
 
-`bench/acc_weights_study.sh BIN_DIR REF=/path/to/Q8_0-first-shard.gguf NAME=/path/to/candidate.gguf ...` compares candidate GGUFs against a Q8_0 reference of the same model (a near-lossless reference that fits next to other work; a full BF16 GGUF is about 105 GiB). It adds a noise-floor control (the reference model run with `-ub 1024`) and writes `accuracy/weights/weights-table.md`. Candidates in the study: UD-Q4_K_XL, UD-Q4_K_M, UD-IQ4_XS, NVIDIA's NVFP4 GGUF and the two NVFP4-expert hybrids. Results are listed as `TBD` in [BASELINE.md](BASELINE.md) until the study has run.
+`bench/acc_weights_study.sh BIN_DIR REF=/path/to/Q8_0-first-shard.gguf NAME=/path/to/candidate.gguf ...` compares candidate GGUFs against a Q8_0 reference of the same model (a near-lossless reference that fits next to other work; a full BF16 GGUF is about 105 GiB). It adds a noise-floor control (the reference model run with `-ub 1024`) and writes `accuracy/weights/weights-table.md`. Candidates in the study: UD-Q4_K_XL, UD-Q4_K_M, UD-IQ4_XS, NVIDIA's NVFP4 GGUF and the two NVFP4-expert hybrids. Results are in [BASELINE.md](BASELINE.md#final-suite-numbers) and [CHECKPOINTS.md](CHECKPOINTS.md#accuracy-of-the-formats-measured).
 
 ## Profiling scripts
 

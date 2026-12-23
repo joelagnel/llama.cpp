@@ -1,6 +1,6 @@
 # Agent guide: the Clawma.cpp improvement loop
 
-This is the procedure for improving the tree without breaking its measurements. Read [BASELINE.md](BASELINE.md) for the current state and [DEADENDS.md](DEADENDS.md) before choosing a target.
+This is the procedure for improving the tree without breaking its measurements. Read [RELEASE.md](RELEASE.md) for the current state (clawma-0.3), [BASELINE.md](BASELINE.md) for the measured baseline and [DEADENDS.md](DEADENDS.md) before choosing a target.
 
 ## Table of Contents
 
@@ -45,7 +45,7 @@ Run `bench/run_accuracy.sh LABEL BIN_DIR "ENVS" ""`. It computes perplexity and 
 
 1. **Know the noise floor.** The same binary re-run gives mean KLD of about zero. A numerically equivalent change (the same model run with `-ub 1024` instead of `2048`) already gives a mean KLD of 0.0185 and 94.6% same-top-token, because MoE routing and 8-bit activations amplify any change in float evaluation order. So only bit-identical evaluation gives about zero; any reorder, fusion or new kernel lands near the floor.
 2. **Pass** when the mean KLD is within about 1.2 times the floor (0.0185 for the Q4_K_XL model) and perplexity is within its error bar. Report the ratio in the commit message.
-3. **Fail or gate** anything above that. Keep it behind an environment variable and say so in the message. Example: the grouped NVFP4 expert GEMM measured mean KLD 0.073164 (3.96 times the floor, 88.9% same top token, max KLD 8.98) and stayed off by default.
+3. **Fail or gate** anything above that. Keep it behind an environment variable and say so in the message. Example: the grouped NVFP4 expert GEMM measured mean KLD 0.073164 (3.96 times the floor, 88.9% same top token, max KLD 8.98) and stayed off by default. It came back as [PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts) once a reference from the same weights showed the loss was the FP4 activations, which the default NVFP4 path has too.
 4. **Changes that touch only the draft head or scheduling** (trimmed draft vocabulary, graph arenas) cannot move the target model's perplexity. The accuracy check for them is unchanged greedy outputs and an unchanged draft acceptance rate on a few prompts; say so in the message.
 5. **Paths that act only on certain weight formats** (NVFP4 experts) need their own reference built from the same weights with the path off. State which reference file you used.
 
@@ -76,7 +76,7 @@ Example of the micro line from the study (conv-state and concat fusions, Q4_K_XL
 
 ## Known pitfalls
 
-- **Ragged batching** needs `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` and `-kvu` (a unified KV cache). Compare against a baseline run with the same `-kvu` flag when isolating its effect: the older-base numbers in [BASELINE.md](BASELINE.md) compare the ragged build (with `-kvu`) against upstream without it.
+- **Ragged batching** needs `LLAMA_RAGGED=1` and `-kvu` (a unified KV cache). Compare against a baseline run with the same `-kvu` flag when isolating its effect: the older-base numbers in [BASELINE.md](BASELINE.md) compare the ragged build (with `-kvu`) against upstream without it.
 - **NVFP4 paths and file loading.** The NVFP4 GGUF is 44 GB; a profile of it under Nsight ran at 1,319 tok/s while the un-profiled warm run gave 2,807. Use warm, un-profiled timing for NVFP4.
 - **`ik_llama.cpp` and some other servers need `--jinja`** for tool-using requests. AgentPerf sends tools; a server that rejects them fails every turn.
 - **AgentPerf needs `ignore_eos` support.** The default `exact` output policy sends it. Strata ignores it and cannot run AgentPerf in exact mode; the `recorded` mode exists but its results are not comparable.
@@ -86,9 +86,9 @@ Example of the micro line from the study (conv-state and concat fusions, Q4_K_XL
 
 ## Where to look first
 
-Ordered by remaining gap in [BASELINE.md](BASELINE.md), skipping what [DEADENDS.md](DEADENDS.md) rules out:
+Ordered by remaining gap, skipping what [DEADENDS.md](DEADENDS.md) rules out. In one session with HyperFlare 0.7.9 ([RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079)), clawma-0.3 reaches 59% of its cold prefill (4,240 against 7,244 tok/s), 72% of its C=1 decode, 60% of its C=16 throughput and 85% of its AgentPerf end-to-end rate. Decode is the larger gap: a HyperFlare verify round takes about 25 ms against about 32 ms and accepts more drafted tokens. The attribution below is from [BASELINE.md](BASELINE.md), measured with F32 activations before PATCHES.md sections 7 to 19, so re-profile the current build first; the open items are in [RELEASE.md](RELEASE.md#next) and [PATCHES.md candidates](PATCHES.md#candidates-not-applied).
 
-1. Cold prefill is about a third of HyperFlare's speed (2,006 vs 6,829 tok/s). Per-op attribution: memory-bound passes and the hyper-connection chain are about three quarters of the gap, but the byte accounting says the chain is bandwidth-limited at about 230 GB/s; a BF16 residual stream end to end is estimated at 2.7 to 5% of prefill. Expert and dense matmuls are the other 28%. Closing the gap probably needs a structural change (fused persistent kernels that keep the 4-stream residual on-chip), not tuning.
+1. On the older base, cold prefill was about a third of HyperFlare's speed (2,006 vs 6,829 tok/s). Per-op attribution: memory-bound passes and the hyper-connection chain are about three quarters of the gap, but the byte accounting says the chain is bandwidth-limited at about 230 GB/s; a BF16 residual stream end to end is estimated at 2.7 to 5% of prefill. Expert and dense matmuls are the other 28%. Closing the gap probably needs a structural change (fused persistent kernels that keep the 4-stream residual on-chip), not tuning.
 2. Concurrency 16 decode (ragged batching reached 270.8 against 328.2 aggregate tok/s on the older base): wire the ragged flash-attention kernels into the graph (they exist and pass op tests but are not called), re-profile the ragged build to see what idle time remains, and measure graph arenas under concurrency.
-3. AgentPerf single-replay end-to-end speed (67.2 vs 84.5 tok/s) follows prefill and first-token time.
+3. AgentPerf single-replay end-to-end speed (67.2 vs 84.5 tok/s on the older base) follows prefill and first-token time.
 4. Weight format: see the weights study in [BASELINE.md](BASELINE.md) before choosing.

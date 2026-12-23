@@ -2,7 +2,7 @@
 
 A llama.cpp fork: an optimized, well-understood llama.cpp tree and the harness around it. It closely tracks upstream master, carries out-of-tree PRs and kernel work until they land upstream, and measures every change. Current focus: **Qwen4-35B-A3B on a DGX Spark (GB10, sm_121a)**.
 
-Start here: [RELEASE.md](RELEASE.md) for what the current release (clawma-0.2) contains, [RECIPES.md](RECIPES.md) to run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in. Every documentation file is listed in the [documentation index](#documentation-index).
+Start here: [RELEASE.md](RELEASE.md) for what the current release (clawma-0.3) contains, [RECIPES.md](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended) to build and run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in. Every documentation file is listed in the [documentation index](#documentation-index).
 
 Two goals:
 
@@ -18,12 +18,12 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 | I want to | Read |
 |---|---|
 | See what changed in a release | [RELEASE.md](RELEASE.md) |
-| Build and run the recommended configuration | [RECIPES.md](RECIPES.md), then [qwen4/SERVING.md](qwen4/SERVING.md#server-settings) |
+| Build and run the recommended configuration | [RECIPES.md, Recipe B](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended), then [qwen4/SERVING.md](qwen4/SERVING.md#server-settings) |
 | Run it as an always-on provider | [qwen4/SERVING.md](qwen4/SERVING.md) |
 | Pick a checkpoint | [CHECKPOINTS.md](CHECKPOINTS.md), accuracy in [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2) |
 | Know what is in the tree and why | [PATCHES.md](PATCHES.md) ([inventory](PATCHES.md#inventory), [summary](PATCHES.md#summary)) |
 | Know every setting tried and the measurement behind it | [RECIPES.md, configuration ledger](RECIPES.md#configuration-ledger) |
-| Compare with upstream llama.cpp and HyperFlare | [qwen4/RESULTS.md](qwen4/RESULTS.md), [RECIPES.md](RECIPES.md#comparison-upstream-llamacpp-clawma-01-and-hyperflare) |
+| Compare with upstream llama.cpp and HyperFlare | [qwen4/RESULTS.md](qwen4/RESULTS.md), [RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079) |
 | See where prefill time goes | [qwen4/RESULTS.md](qwen4/RESULTS.md#where-prefill-time-goes-recipe-b), [BASELINE.md](BASELINE.md) |
 | Pick the next optimization | [PATCHES.md candidates](PATCHES.md#candidates-not-applied), then [DEADENDS.md](DEADENDS.md) |
 | Measure a change | [TOOLS.md](TOOLS.md), [AGENTS.md](AGENTS.md), [METHODOLOGY.md](METHODOLOGY.md) |
@@ -32,8 +32,8 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 
 | File | What it is |
 |---|---|
-| [RELEASE.md](RELEASE.md) | Release notes: clawma-0.2 and clawma-0.1, with changes, recommended configuration, results, hardware scope and known issues |
-| [RECIPES.md](RECIPES.md) | Build, checkpoints, frozen llama-server recipes, the configuration ledger, and the comparison with upstream llama.cpp and HyperFlare |
+| [RELEASE.md](RELEASE.md) | Release notes: clawma-0.3, clawma-0.2 and clawma-0.1, with changes, recommended configuration, results, hardware scope and known issues |
+| [RECIPES.md](RECIPES.md) | Build (with CUTLASS), checkpoints, the llama-server recipes (the deployed clawma-0.3 configuration, the most accurate one on Q4_K_XL, and the frozen Recipe A), the configuration ledger, and the comparisons with upstream llama.cpp and HyperFlare |
 | [PATCHES.md](PATCHES.md) | Inventory of every patch considered (applied, already upstream, candidates not applied, dropped), and for each applied one: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
 | [qwen4/RESULTS.md](qwen4/RESULTS.md) | Qwen4-35B-A3B results: performance of Clawma, upstream llama.cpp and HyperFlare, speculative decoding statistics, where prefill time goes, accuracy against BF16, AA accuracy battery, draft model study |
 | [qwen4/SERVING.md](qwen4/SERVING.md) | Running Qwen4-35B-A3B as an always-on provider: server flags, PLE table and `--load-mode` (vs HyperFlare's `--embedding-table-storage`), memory budget, client `maxTokens`, slots |
@@ -58,18 +58,18 @@ cmake -S . -B build -DGGML_NATIVE=ON -DGGML_CUDA=ON -DGGML_CURL=ON -DGGML_RPC=ON
 cmake --build build -j6 --target llama-server llama-bench llama-perplexity test-backend-ops
 ```
 
-For the grouped NVFP4 expert GEMM ([PATCHES.md 11](PATCHES.md#11-cutlass-grouped-gemm-for-the-nvfp4-experts)), add `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=/path/to/cutlass` and run with `GGML_CUDA_NVFP4_GROUPED=1`.
+For the grouped expert GEMMs ([PATCHES.md](PATCHES.md) sections 11, 16 and 17), add `-DGGML_CUDA_NVFP4_GROUPED=ON -DGGML_CUDA_CUTLASS_DIR=/path/to/cutlass` (a CUTLASS 3.x or 4.x source tree). The recommended configuration then runs with `GGML_CUDA_NVFP4_GROUPED=1 GGML_CUDA_DENSE_WEIGHT_CACHE=1 GGML_CUDA_DENSE_MXFP8=1 GGML_CUDA_MXFP8_GROUPED=1` ([RECIPES.md](RECIPES.md#build)).
 
 `llama-perplexity` is needed for the accuracy check and is not part of the default targets used by the suite.
 
-Ragged batching (the biggest concurrency win so far) is opt-in at run time: `LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1` and a unified KV cache (`-kvu`).
+Ragged batching (the biggest concurrency win so far) is opt-in at run time: `LLAMA_RAGGED=1` and a unified KV cache (`-kvu`).
 
 ## Run the suite
 
 ```
 source bench/env.sh        # sets the CLAWMA_* variables below (edit the defaults first)
-bench/run_suite.sh LABEL /path/to/build/bin "LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1" "-kvu"
-bench/run_accuracy.sh LABEL /path/to/build/bin "LLAMA_RAGGED=1 LLAMA_RS_REPLAY=1" ""
+bench/run_suite.sh LABEL /path/to/build/bin "LLAMA_RAGGED=1" "-kvu"
+bench/run_accuracy.sh LABEL /path/to/build/bin "LLAMA_RAGGED=1" ""
 ```
 
 The suite takes roughly one hour (about 55 to 75 minutes on the Spark). It writes `$CLAWMA_OUT/clawma/LABEL/summary.md` (a table ready for a commit message) and `summary.json` (machine readable). The accuracy script writes `$CLAWMA_OUT/accuracy/LABEL.md` (the accuracy block). A new reference for KL divergence must be generated once per target model with `LABEL=base-master` (see [TOOLS.md](TOOLS.md)).
