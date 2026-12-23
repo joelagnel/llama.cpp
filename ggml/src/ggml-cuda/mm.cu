@@ -13,6 +13,9 @@
 
 #include <cctype>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <tuple>
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -94,6 +97,51 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
     }
 }
 
+// GGML_CUDA_DENSE_WEIGHT_CACHE=1: keep the BF16/F16 copy of quantized weights that the cuBLAS path converts, instead of
+// converting them on every call. Costs device memory of 2 bytes per weight of every matmul that takes this path; the
+// weights must not change while the process runs (the cache is keyed by address, as for GGML_CUDA_NVFP4_GROUPED).
+static bool ggml_cuda_dense_weight_cache_enabled() {
+    static const bool v = [] {
+        const char * s = getenv("GGML_CUDA_DENSE_WEIGHT_CACHE");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    return v;
+}
+
+// returns the cached conversion of src0, or nullptr if src0 is not cached and cannot be cached now
+template <typename cuda_t>
+static const cuda_t * ggml_cuda_dense_weight_cache_get(const ggml_tensor * src0, to_t_cuda_t<cuda_t> convert_func, cudaStream_t stream) {
+    static std::mutex mutex;
+    static std::map<std::tuple<int, const void *, ggml_type, ggml_type, int64_t>, void *> cache;
+
+    if (!ggml_cuda_dense_weight_cache_enabled() || src0->buffer == nullptr ||
+            ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    // F16 and BF16 have one size, so the key holds the converted type
+    constexpr ggml_type dst_type = std::is_same_v<cuda_t, float> ? GGML_TYPE_F32 : std::is_same_v<cuda_t, half> ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+    const std::tuple<int, const void *, ggml_type, ggml_type, int64_t> key{ggml_cuda_get_device(), src0->data, src0->type, dst_type, ggml_nelements(src0)};
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        return (const cuda_t *) it->second;
+    }
+    // the allocation is not possible while a CUDA graph is captured
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    if (status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    void * ptr = nullptr;
+    if (cudaMalloc(&ptr, ggml_nelements(src0)*sizeof(cuda_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    convert_func(src0->data, (cuda_t *) ptr, ggml_nelements(src0), stream);
+    cache.emplace(key, ptr);
+    return (const cuda_t *) ptr;
+}
+
 // returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -136,26 +184,27 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
+    } else if (ggml_is_contiguously_allocated(src0)) {
+        const auto convert_func = traits::convert(src0->type);
+        GGML_ASSERT(convert_func != nullptr);
+        src0_ptr = ggml_cuda_dense_weight_cache_get<cuda_t>(src0, convert_func, main_stream);
+        if (src0_ptr == nullptr) {
+            src0_ptr = src0_alloc.alloc(ggml_nelements(src0));
+            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+        }
+        const size_t src0_bs = ggml_blck_size(src0->type);
+        s01 *= src0_bs;
+        s02 *= src0_bs;
+        s03 *= src0_bs;
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
-
-        if (ggml_is_contiguously_allocated(src0)) {
-            const auto convert_func = traits::convert(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
-            const size_t src0_bs = ggml_blck_size(src0->type);
-            s01 *= src0_bs;
-            s02 *= src0_bs;
-            s03 *= src0_bs;
-        } else {
-            const auto convert_func = traits::convert_nc(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
-            s01 = ne00;
-            s02 = ne01*s01;
-            s03 = ne02*s02;
-            is_src0_cont_2 = true;
-        }
+        const auto convert_func = traits::convert_nc(src0->type);
+        GGML_ASSERT(convert_func != nullptr);
+        convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+        s01 = ne00;
+        s02 = ne01*s01;
+        s03 = ne02*s02;
+        is_src0_cont_2 = true;
         src0_ptr = src0_alloc.get();
     }
 
