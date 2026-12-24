@@ -4,6 +4,7 @@
 
 - [Benchmark suite](#benchmark-suite)
 - [Metrics and how they are computed](#metrics-and-how-they-are-computed)
+- [Benchmark charts](#benchmark-charts)
 - [Accuracy check](#accuracy-check)
 - [Weight-format study](#weight-format-study)
 - [Profiling scripts](#profiling-scripts)
@@ -60,6 +61,20 @@ Cold prefill: `aiperf profile ... --isl 8192 --isl-stddev 0 --osl 16 --osl-stdde
 | `prefill_8k.tok_s` | prompt length / TTFT p50 | Cold prefill speed through the server |
 
 `bench/summary.py LABEL` writes both `summary.md` (a table for commit messages) and `summary.json` (keys `speedbench_c1|c4|c16`, `agentperf_single`, `agentperf_n4`, `prefill_8k`) for automated comparison.
+
+## Benchmark charts
+
+Run these commands from `clawma/` with Python 3 and Matplotlib. Use Lato for the release typography. The script also accepts a PDF output path.
+
+```sh
+python3 bench/plot_history.py bench/history-0.4.csv charts/history-0.4.png
+python3 bench/plot_history.py bench/paired-0.4.csv charts/paired-0.4.png --mode paired
+```
+
+Add one CSV row per measured build or patch. The `change` field uses `|` for a line break. Set `kind` to `release` for a blue milestone, `current` for the green candidate or `reference` for a separate orange comparison. Leave unmeasured cells empty. Keep historical data and paired gains separate.
+
+- [History](bench/history-0.4.csv) uses absolute rates from the [baseline](BASELINE.md#single-request) and saved suite summaries. `pp` is cold 8k prefill. `out`, `agent` and `n4` are AgentPerf output, end-to-end and four-replay aggregate rates. `c1`, `c4` and `c16` are SpeedBench per-user (one slot) and aggregate (four and sixteen slots) rates. `attft` and `c1ttft` are median times to first token in ms. The asterisk marks the prior 0.3 comparison and the dagger marks the low HC run whose rerun reached 311.4 tok/s.
+- [Paired results](bench/paired-0.4.csv) use `100 * (after / before - 1)` with unrounded means. Each change uses its own baseline. The first eight columns are the historical server comparisons in [RECIPES.md](RECIPES.md#decode-and-concurrency) and [the 0.3 release](RELEASE.md#clawma-03-2026-12-23). The remaining columns show the [0.4 experiments](PATCHES.md#changes-in-clawma-04). `pp4` and `pp8` are interleaved `llama-bench` rates and `short` is the short coding test. The full stack column uses the independently measured combined result.
 
 ## Accuracy check
 
