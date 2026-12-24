@@ -2,6 +2,8 @@
 
 How clawma-0.3 runs Qwen4-35B-A3B as a long-lived, OpenAI-compatible provider on a DGX Spark (GB10, 121 GB unified memory). HyperFlare runs next to it for comparison. It covers the server flags, where memory goes, and the client settings that broke long replies.
 
+The same server settings work with [clawma-0.4](../RELEASE.md#clawma-04-2026-12-23). The examples below describe the 0.3 deployment.
+
 ## Table of Contents
 
 - [Server settings](#server-settings)

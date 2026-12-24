@@ -1,6 +1,6 @@
 # Agent guide: the Clawma.cpp improvement loop
 
-This is the procedure for improving the tree without breaking its measurements. Read [RELEASE.md](RELEASE.md) for the current state (clawma-0.3), [BASELINE.md](BASELINE.md) for the measured baseline and [DEADENDS.md](DEADENDS.md) before choosing a target.
+This is the procedure for improving the tree without breaking its measurements. Read [RELEASE.md](RELEASE.md) for the current state (clawma-0.4), [BASELINE.md](BASELINE.md) for the measured baseline and [DEADENDS.md](DEADENDS.md) before choosing a target.
 
 ## Table of Contents
 
@@ -86,7 +86,7 @@ Example of the micro line from the study (conv-state and concat fusions, Q4_K_XL
 
 ## Where to look first
 
-Ordered by remaining gap, skipping what [DEADENDS.md](DEADENDS.md) rules out. In one session with HyperFlare 0.7.9 ([RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079)), clawma-0.3 reaches 59% of its cold prefill (4,240 against 7,244 tok/s), 72% of its C=1 decode, 60% of its C=16 throughput and 85% of its AgentPerf end-to-end rate. Decode is the larger gap: a HyperFlare verify round takes about 25 ms against about 32 ms and accepts more drafted tokens. The attribution below is from [BASELINE.md](BASELINE.md), measured with F32 activations before PATCHES.md sections 7 to 19, so re-profile the current build first; the open items are in [RELEASE.md](RELEASE.md#next) and [PATCHES.md candidates](PATCHES.md#candidates-not-applied).
+The [0.4 comparison](RECIPES.md#comparison-clawma-04-and-hyperflare-079) puts Clawma at 66% of HyperFlare 0.7.9 on cold prefill, 76% on single-user decode, 58% on C=16 throughput and 85% on AgentPerf end to end. Use the [benchmark charts](TOOLS.md#benchmark-charts) to compare workloads and the paired measurements to assess individual changes. The attribution below is from [BASELINE.md](BASELINE.md), measured with F32 activations before PATCHES.md sections 7 to 19, so re-profile the current build first; the open items are in [RELEASE.md](RELEASE.md#next) and [PATCHES.md candidates](PATCHES.md#candidates-not-applied).
 
 1. On the older base, cold prefill was about a third of HyperFlare's speed (2,006 vs 6,829 tok/s). Per-op attribution: memory-bound passes and the hyper-connection chain are about three quarters of the gap, but the byte accounting says the chain is bandwidth-limited at about 230 GB/s; a BF16 residual stream end to end is estimated at 2.7 to 5% of prefill. Expert and dense matmuls are the other 28%. Closing the gap probably needs a structural change (fused persistent kernels that keep the 4-stream residual on-chip), not tuning.
 2. Concurrency 16 decode (ragged batching reached 270.8 against 328.2 aggregate tok/s on the older base): wire the ragged flash-attention kernels into the graph (they exist and pass op tests but are not called), re-profile the ragged build to see what idle time remains, and measure graph arenas under concurrency.

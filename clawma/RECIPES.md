@@ -9,6 +9,8 @@
 - [Recipe A: NVIDIA NVFP4 + BF16, frozen at clawma-0.1](#recipe-a-nvidia-nvfp4--bf16-frozen-at-clawma-01)
 - [Flags explained](#flags-explained)
 - [Configuration ledger](#configuration-ledger)
+- [Comparison: clawma-0.4 and HyperFlare 0.7.9](#comparison-clawma-04-and-hyperflare-079)
+  - [Grouped NVFP4 retest on 0.4](#grouped-nvfp4-retest-on-04)
 - [Comparison: clawma-0.3 and HyperFlare 0.7.9](#comparison-clawma-03-and-hyperflare-079)
 - [Earlier comparison: upstream llama.cpp, clawma-0.1 and HyperFlare 0.7.7](#earlier-comparison-upstream-llamacpp-clawma-01-and-hyperflare-077)
   - [Decode and concurrency](#decode-and-concurrency)
@@ -181,6 +183,48 @@ Every setting tried on Qwen4-35B-A3B (Q4_K_XL unless the row says otherwise), wi
 | Write the fused RoPE copy into the pad | After moving the pad | 4k +0.48%, 8k +0.49% (4 pairs) | Part of the QSA patch |
 | QSA padding and fusion together | Against BF16 scaling | 4k +0.61%, 8k +0.74% (4 pairs) | Included in 0.4 |
 | Full prefill stack vs. 0.3 | All nine CUDA optimizations | 4k +10.75%, 8k +10.22% (6 pairs) | Included in 0.4 |
+
+## Comparison: clawma-0.4 and HyperFlare 0.7.9
+
+One session on the DGX Spark (GB10), 2026-12-23. Each server ran alone. The order was clawma-0.3 (single slot), HyperFlare 0.7.9 (FP4-Local, signed `gb10` core), then clawma-0.4. Both Clawma builds used Recipe B with NVFP4-HQ and the same MTP draft. HyperFlare used 70G of memory, 262,144 KV tokens and the embedding table in RAM.
+
+Rates are tokens/s. A dash means the comparison does not apply or the test was outside the 0.3 rerun. AIPerf 0.12 ran SpeedBench coding with 10 measured requests at C=1 and 64 each at C=4 and C=16. Cold prefill divides the mean input length by median time to first token over 12 fresh prompts targeting 8,192 tokens. AgentPerf 0.4 used the default replay with exact output lengths. All 168 turns per replay succeeded.
+
+SpeedBench uses sampled responses. Mean output length at C=1 was 1,677 tokens on 0.3, 1,555 on 0.4 and 1,529 on HyperFlare. Across the ten measured requests the Clawma servers logged 11,362 accepted drafts out of 16,220 (70.0%) and 10,278 out of 15,811 (65.0%), respectively. Dividing total decode time by generated tokens minus accepted drafts gives 28.81 and 27.56 ms per round. Fewer accepted drafts reduced the benefit of faster rounds on this run.
+
+These are single suite runs with typical variation of 1–4%. For individual patch effects, use the [interleaved comparisons](PATCHES.md#changes-in-clawma-04). Decode varies with draft acceptance. The prefill microbenchmark runs without the server's MTP replay graph.
+
+| Test | 0.3 | 0.4 | Change vs. 0.3 | HyperFlare 0.7.9 | 0.4 / HyperFlare |
+|---|---:|---:|---:|---:|---:|
+| SpeedBench C=1, per user | 110.9 | 113.0 | +1.8% | 148.7 | 76% |
+| SpeedBench C=1, median TTFT (ms) | 255 | 245 | -3.9% | 77 | — |
+| SpeedBench C=4, aggregate | — | 197.7 | — | 293.9 | 67% |
+| SpeedBench C=16, aggregate | — | 306.5 | — | 528.8 | 58% |
+| AgentPerf single, end to end | 84.5 | 86.7 | +2.6% | 102.0 | 85% |
+| AgentPerf single, output | 111.4 | 113.3 | +1.7% | 118.4 | 96% |
+| AgentPerf single, median TTFT (ms) | 415 | 401 | -3.2% | 176 | — |
+| AgentPerf four replays, aggregate | — | 127.4 | — | 159.5 | 80% |
+| Cold 8k prefill | 4,319 | 4,774 | +10.6% | 7,197 | 66% |
+
+### Grouped NVFP4 retest on 0.4
+
+In a separate session we ran three interleaved pairs on the same 0.4 binary, grouped on then off in each pair. Only `GGML_CUDA_NVFP4_GROUPED` changed. Recipe B kept its overlapped hyper-connection loads, dense weight cache, dense MXFP8 and grouped MXFP8. Each run used 10 SpeedBench requests, 12 cold prompts and one AgentPerf replay. All 1,008 replay turns succeeded without short outputs. Each replay generated 30,883 tokens.
+
+The table gives means with sample relative standard deviations in parentheses. Rates are tok/s. Latencies are in ms. The change is the ratio of the two means minus one. Lower latency is better.
+
+| Metric | Off | On | Change |
+|---|---:|---:|---:|
+| Cold 8k prefill | 4,578.79 (0.30%) | 4,689.57 (0.58%) | +2.42% |
+| SpeedBench C=1 | 113.75 (1.19%) | 114.51 (0.38%) | +0.67% |
+| SpeedBench median TTFT | 254.54 (3.05%) | 249.42 (2.60%) | -2.01% |
+| AgentPerf output | 115.28 (2.66%) | 114.46 (3.16%) | -0.72% |
+| AgentPerf end to end | 87.40 (1.82%) | 87.07 (2.43%) | -0.37% |
+| AgentPerf median TTFT | 406.44 (1.11%) | 408.54 (0.57%) | +0.52% |
+| AgentPerf ms per decode round | 29.122 (0.33%) | 29.088 (0.24%) | -0.12% |
+
+Grouped NVFP4 won all three cold prefill pairs (+3.26%, +2.29%, +1.71%). The mean end-to-end change was smaller than the run-to-run variation. It won two replays and lost one. In the slower replay, draft acceptance fell from 83.93% to 76.88% and the server took 9,524 rounds instead of 8,971. Each round was slightly faster with grouping enabled. Across all pairs the mean prompt evaluation time fell from 82.23 to 81.65 seconds per replay. The extra generation time varied with draft acceptance. These runs give no clear evidence of a sustained decode regression.
+
+On RTX PRO 6000, turning the flag off changed mean KLD against BF16 from 0.076114 to 0.078614, perplexity from 6.202695 to 6.172635 and top-token agreement from 89.386% to 89.215%. Keep the flag enabled for the repeatable prefill gain.
 
 ## Comparison: clawma-0.3 and HyperFlare 0.7.9
 

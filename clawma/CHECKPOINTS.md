@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B checkpoints
 
-Every Qwen4-35B-A3B checkpoint used, measured or considered for clawma-0.1 to clawma-0.3: the original safetensors, the ModelOpt and other NVFP4 releases, and the GGUFs. Sizes and dates are from the Hugging Face API on 2026-12-22. All repositories listed are Apache-2.0.
+Every Qwen4-35B-A3B checkpoint used, measured or considered for clawma-0.1 to clawma-0.4: the original safetensors, the ModelOpt and other NVFP4 releases, and the GGUFs. Sizes and dates are from the Hugging Face API on 2026-12-22. All repositories listed are Apache-2.0.
 
 ## Table of Contents
 
@@ -104,6 +104,6 @@ The reference is Q8_0, not BF16, and the text is one English corpus; see [RECIPE
 | Engine | Target | Draft |
 |---|---|---|
 | llama.cpp (upstream, day 0, clawma-0.1) | `UD-Q4_K_XL` (Recipe B); `NVFP4-nvidia` GGUF (Recipe A) | `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` |
-| clawma-0.2, clawma-0.3 | `Qwen4-35B-A3B-NVFP4-HQ.gguf` (Recipe B); `UD-Q4_K_XL` for the most accurate setup | `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` |
+| clawma-0.2, clawma-0.3, clawma-0.4 | `Qwen4-35B-A3B-NVFP4-HQ.gguf` (Recipe B); `UD-Q4_K_XL` for the most accurate setup | `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` |
 | HyperFlare | core exported from local-inference-lab/Qwen4-35B-A3B-NVFP4 | built-in MTP (up to 5 drafts); Tether recipe: Avifenesh/Qwen4-35B-A3B-Tether |
 | vLLM (reference runs) | an NVFP4 safetensors checkpoint | MTP |

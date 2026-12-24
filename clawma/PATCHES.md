@@ -4,6 +4,7 @@
 
 - [Base](#base)
 - [Changes in clawma-0.4](#changes-in-clawma-04)
+  - [Benchmark changes by patch](#benchmark-changes-by-patch)
 - [Inventory](#inventory)
 - [Summary](#summary)
 - [1. Ragged ubatches for GDN hybrid models](#1-ragged-ubatches-for-gdn-hybrid-models)
@@ -36,13 +37,13 @@
 
 ## Base
 
-ggml-org/llama.cpp master `06a0bf671` (2026-12-22). The numbered sections document the changes through 0.3. The 0.4 additions are grouped below. Branch `clawma-0.1` on github.com/joelagnel/llama.cpp is the `bf16` line (all five groups, the fixes of section 6, the CUDA changes of sections 7 to 17 and 19, the changes in 0.4 and the `clawma/` directory). Tag `clawma-0.1` marks the release before the fixes, `clawma-0.2` the release with sections 1 to 11, and `clawma-0.3` the release with sections 1 to 17 and 19 (section 18 was measured and not carried).
+The branch `clawma-0.1` in [joelagnel/llama.cpp](https://github.com/joelagnel/llama.cpp) builds on ggml-org/llama.cpp master `06a0bf671` (2026-12-22). Tag `clawma-0.1` predates the sampler fixes. Tag `clawma-0.2` includes patches 1–11. Tag `clawma-0.3` includes 1–17 and 19. Patch 18 was dropped after testing. Tag `clawma-0.4` adds patches 20–29 in the [summary](#summary).
 
 ## Changes in clawma-0.4
 
 The 0.4 tag adds the queue change and nine prefill optimizations to 0.3. All timings use Qwen4-35B-A3B NVFP4-HQ on a DGX Spark with Recipe B.
 
-**Server queue.** Each MTP round yields to the queue three times. Waking a worker and waiting for it to report idle even when the queue was empty cost about 1.2 ms per round. The worker now wakes for queued work during a yield. The main thread waits only for an active callback. No flag is needed.
+**20. Server queue.** Each MTP round yields to the queue three times. Waking a worker and waiting for it to report idle even when the queue was empty cost about 1.2 ms per round. The worker now wakes for queued work during a yield. The main thread waits only for an active callback. No flag is needed.
 
 We interleaved single-slot runs with three probabilistic drafts, four coding prompts twice per run, thinking off and a 1,024-token cap. Parentheses give the sample relative standard deviation across runs.
 
@@ -54,7 +55,7 @@ We interleaved single-slot runs with three probabilistic drafts, four coding pro
 
 Waking the worker on demand reduced time per round in all four pairs (-4.1%). Higher draft acceptance also contributed to the observed +6.3% in tokens/s. The diagnostic arm lacks a fourth sample. In a separate four-pair run, disabling yields cut 28.95 to 27.41 ms. We discarded that shortcut because it prevents queue processing during compute. On the RTX PRO 6000, all three 128-token greedy completions and the draft counts matched (254 accepted out of 375). All 521 server component assertions passed. With wake on work, three requests each to `/metrics` and `/slots` returned HTTP 200 within 2 ms while a generation streamed to completion.
 
-**Prefill.** Each of the first four rows adds one CUDA change to the previous build. The next two rows check the combined gains. Subsequent rows add one optimization at a time until the final comparisons. The gated output norm builds on all four GDN changes. It fuses RMS normalization, weighting and the sigmoid gate while preserving intermediate rounding. Values are mean `llama-bench` tokens/s (sample relative standard deviation), with `-b 4096 -ub 4096 -at bf16 -fa 1 -r 2` per arm per round. RTX PRO 6000 backend tests passed 112/112 and the GDN output comparison was bit-exact.
+**21–29. Prefill.** Each of the first four rows adds one CUDA change to the previous build. The next two rows check the combined gains. Subsequent rows add one optimization at a time until the final comparisons. The gated output norm builds on all four GDN changes. It fuses RMS normalization, weighting and the sigmoid gate while preserving intermediate rounding. Values are mean `llama-bench` tokens/s (sample relative standard deviation), with `-b 4096 -ub 4096 -at bf16 -fa 1 -r 2` per arm per round. RTX PRO 6000 backend tests passed 112/112 and the GDN output comparison was bit-exact.
 
 | Change | Pairs | 4,096 tokens | 8,192 tokens |
 |---|---:|---:|---:|
@@ -73,7 +74,10 @@ Waking the worker on demand reduced time per round in all four pairs (-4.1%). Hi
 | QSA padding and fusion together | 4 | 6,051.1 (0.14%) to 6,088.1 (0.22%), +0.61% | 5,867.7 (0.25%) to 5,911.0 (0.25%), +0.74% |
 | Full prefill stack vs. 0.3 | 6 | 5,497.4 (0.41%) to 6,088.3 (0.22%), +10.75% | 5,335.4 (0.18%) to 5,880.9 (1.39%), +10.22% |
 
-**How the fusions work**
+**How the kernels work**
+
+- The GDN kernel skips products with zero residuals when the keys already fit in BF16. On GB10 it splits each of 32 heads into 48, 40 and 40 value columns so 96 blocks can use all 48 SMs. Prefetching overlaps loads with computation. A half warp per row lets the triangular solve process two rows together.
+- The gated output norm normalizes, weights and gates each row in one kernel. It rounds the norm and sigmoid at the same points as the original operations.
 
 - The shared expert computes its sigmoid, product and sum with the routed experts in one kernel. The product rounds to the original type before addition.
 - The attention gate reads the strided BF16 projection directly. This avoids a contiguous F32 copy.
@@ -81,6 +85,38 @@ Waking the worker on demand reduced time per round in all four pairs (-4.1%). Hi
 - Moving the QSA query pad next to its cast has no measurable effect alone. It lets the fused RoPE kernel write straight into the padded output. The two changes ship together. The table reports both steps and an independent comparison of the complete patch against the previous build.
 
 **Accuracy.** On an RTX PRO 6000 with Recipe B, both 0.3 and 0.4 measured perplexity 6.202695, mean KLD 0.076114 and 89.386% top-token agreement against BF16 (12 chunks of 2,048 tokens, `-b 2048 -ub 2048`). Per-fusion checks at `-b 4096 -ub 4096` also kept mean KLD unchanged at 0.080131. Compare runs with matching batch settings. The combined CUDA build passed GDN (112/112), gated norm (15/15), shared expert (17/17), strided attention gate (3/3), RMS norm family (880/880, including gated norm and fused RoPE), RoPE (714/714) and padding (39/39) checks.
+
+The two test commits cover [queue scheduling](https://github.com/joelagnel/llama.cpp/commit/efbf6116c729734cfdc3d07f89012791e6f07924) (`efbf6116c`, 521 assertions in the component suite) and [BF16 GDN prefill](https://github.com/joelagnel/llama.cpp/commit/9168e2339e592bd67fe2aef0c58f915df85808e9) (`9168e2339`, including a partial last chunk and two sequences). Neither changes inference.
+
+### Benchmark changes by patch
+
+The [summary](#summary) lists every patch, including the initial six. The early tests used different settings, so the [0.1 server comparison](RECIPES.md#earlier-comparison-upstream-llamacpp-clawma-01-and-hyperflare-077) groups that release. In those runs, ragged batching with unified KV raised aggregate SpeedBench throughput from 91.4 to 168.5 tok/s at C=4 and from 218.1 to 270.8 at C=16. The draft head test rose from 73.5 to 88.3 tok/s in one slot. BF16 raised cold prefill from 2,371 to 2,907 tok/s at `-ub 2048`.
+
+Each cell compares throughput with the baseline run alongside that patch or group. A dash means there was no separate measurement. These percentages do not add up across rows. Server changes of a few percent can be sampling noise, especially in single comparisons. See [benchmark history](charts/history-0.4.png) for absolute rates, concurrency and first-token latency.
+
+| Patch or group | Cold 8k | AgentPerf output | AgentPerf end to end | SpeedBench C=1 | Bench 4k | Bench 8k | Short decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 7–9 · HC fusions + concat | +3.82% | +0.03% | +0.03% | +0.71% | — | — | — |
+| 10 · Dense cuBLAS | +4.50% | +3.05% | +2.47% | +0.29% | — | — | — |
+| 11 · Grouped NVFP4 | +1.80% | -1.45% | -0.95% | -0.24% | — | — | — |
+| 12–13 · HC loads + dense cache | +3.48% | -0.42% | +0.15% | -0.02% | — | — | — |
+| 14 · Single-pass HC | +3.19% | +3.13% | +2.43% | +0.46% | — | — | — |
+| 15 · Dense MXFP8 | +4.45% | -1.09% | -0.69% | +2.70% | — | — | — |
+| 16–17 · Grouped MXFP8 + reduction | +6.11% | +1.10% | +1.63% | +0.36% | — | — | — |
+| 19 · BF16 conv¹ | +6.90% | +6.07% | +5.20% | +1.10% | — | — | — |
+| 20 · Queue yield | — | — | — | — | — | — | +6.31% |
+| 21 · Skip zero residuals | — | — | — | — | +0.65% | +1.08% | — |
+| 22 · 3 value slices | — | — | — | — | +1.95% | +2.19% | — |
+| 23 · GDN prefetch | — | — | — | — | +0.54% | +0.36% | — |
+| 24 · Half-warp inverse | — | — | — | — | +0.39% | +0.50% | — |
+| 25 · Gated norm | — | — | — | — | +3.60% | +3.53% | — |
+| 26 · Shared expert | — | — | — | — | +0.75% | +0.79% | — |
+| 27 · Attention gate | — | — | — | — | +1.02% | +0.91% | — |
+| 28 · BF16 norm + scale | — | — | — | — | +0.78% | +0.56% | — |
+| 29 · QSA pad + RoPE | — | — | — | — | +0.61% | +0.74% | — |
+| 20–29 · 0.4 vs. 0.3 | +10.55% | +1.71% | +2.56% | +1.83% | +10.75% | +10.22% | — |
+
+¹ The baseline for patch 19 ran unusually slowly. Use the [interleaved kernel results](#19-conv-state-fused-with-bf16-activations) to assess its prefill gain. The server rows for patches 7–19 come from historical runs. See [paired data](bench/paired-0.4.csv) and the [plot](charts/paired-0.4.png).
 
 ## Inventory
 
@@ -135,18 +171,26 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 | Hyper-connection norm alias / fused `hc_post` + norm (earlier attempt, F32 at `-ub 2048`) | none (Clawma) | Dropped; superseded by [7](#7-fused-hc_post-and-the-next-hc_mix-norm) | [Tried and not carried](#tried-and-not-carried) |
 | Adaptive MTP draft length | upstream option | Dropped | [Tried and not carried](#tried-and-not-carried) |
 | Host top-k sampling fast path | none (Clawma) | Dropped | [Tried and not carried](#tried-and-not-carried) |
-| Server queue wake on work | none (Clawma) | Included in 0.4 | [Changes in clawma-0.4](#changes-in-clawma-04) |
-| Disable yields | none (experiment) | Diagnostic only | [Changes in clawma-0.4](#changes-in-clawma-04) |
-| GDN key residuals, value slices, prefetch and half-warp inverse | none (Clawma) | Included in 0.4 | [Changes in clawma-0.4](#changes-in-clawma-04) |
-| Fuse the GDN gated output norm | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
-| Fuse shared-expert sigmoid, multiply and add | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
-| Read the BF16 attention gate in place | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
-| Fuse BF16 RMS normalization and scaling | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
-| Move the QSA query pad next to the cast | none (Clawma) | Prerequisite only | [Measurements](#changes-in-clawma-04) |
-| Write the fused RoPE copy into the pad | none (Clawma) | Part of the QSA patch | [Measurements](#changes-in-clawma-04) |
-| QSA padding and fusion together | none (Clawma) | Included in 0.4 | [Measurements](#changes-in-clawma-04) |
+| Wake the queue worker only for pending work | none (Clawma) | Included in 0.4, [`dfe0106ab`](https://github.com/joelagnel/llama.cpp/commit/dfe0106aba87d350687d2d7405517dfcf3bf403f) | [20](#changes-in-clawma-04) |
+| Skip zero BF16 key residuals | none (Clawma) | Included in 0.4, [`bde3762df`](https://github.com/joelagnel/llama.cpp/commit/bde3762df1847061baca4b187b917cfc84f681fa) | [21](#changes-in-clawma-04) |
+| Split GDN heads into three value slices | none (Clawma) | Included in 0.4, [`9d854642b`](https://github.com/joelagnel/llama.cpp/commit/9d854642b33ff3fcf2dd7f5e4181257d4fa4747b) | [22](#changes-in-clawma-04) |
+| Prefetch the next GDN chunk | none (Clawma) | Included in 0.4, [`9d0c32ad6`](https://github.com/joelagnel/llama.cpp/commit/9d0c32ad6d2e3bb089a8952201a80457a968dcac) | [23](#changes-in-clawma-04) |
+| Invert the GDN chunk matrix with half a warp per row | none (Clawma) | Included in 0.4, [`395afa011`](https://github.com/joelagnel/llama.cpp/commit/395afa01198d41e0b63935dcd768efe29f96a341) | [24](#changes-in-clawma-04) |
+| Fuse the GDN gated output norm | none (Clawma) | Included in 0.4, [`e9c10c77c`](https://github.com/joelagnel/llama.cpp/commit/e9c10c77cbbb06ad73657a7ae7d61fc2ff76f750) | [25](#changes-in-clawma-04) |
+| Fuse shared-expert sigmoid, multiply and add | none (Clawma) | Included in 0.4, [`01da0f368`](https://github.com/joelagnel/llama.cpp/commit/01da0f368f6d9448700912f3eb854adc3ccdab23) | [26](#changes-in-clawma-04) |
+| Read the BF16 attention gate in place | none (Clawma) | Included in 0.4, [`e8f1d70b9`](https://github.com/joelagnel/llama.cpp/commit/e8f1d70b9c1f96c43dff2c96221b7a30e74c4881) | [27](#changes-in-clawma-04) |
+| Fuse BF16 RMS normalization and scaling | none (Clawma) | Included in 0.4, [`7d64f8733`](https://github.com/joelagnel/llama.cpp/commit/7d64f873321beebc8e8afe4e7aedfcc1de61ea3c) | [28](#changes-in-clawma-04) |
+| Combine QSA padding and the RoPE copy | none (Clawma) | Included in 0.4, [`61b30e9e1`](https://github.com/joelagnel/llama.cpp/commit/61b30e9e115e708a0d17efa17b5057f91dfc37c2) | [29](#changes-in-clawma-04) |
+| Disable yields | none (experiment) | Diagnostic only | [Queue comparison](#changes-in-clawma-04) |
+| Move the QSA pad alone | none (experiment) | Neutral, included only with the RoPE fusion | [29](#changes-in-clawma-04) |
+| Avoid unnecessary speculative sampler snapshots | [#33379](https://github.com/ggml-org/llama.cpp/pull/33379) | Candidate | Profile the clone separately from the random number generator fix |
+| BF16 GDN decode prologue | [#34787](https://github.com/ggml-org/llama.cpp/pull/34787) | Merged after the base | Check the prologue separately from [19](#19-conv-state-fused-with-bf16-activations) |
+| Keep CUDA graph executables across topology changes | [#34631](https://github.com/ggml-org/llama.cpp/pull/34631) | Candidate | Count graph instantiations at C=4 and C=16 |
+| Skip early checkpoints | [#35473](https://github.com/ggml-org/llama.cpp/pull/35473) | Candidate | Check prompt splits and cache reuse |
 
 ## Summary
+
+For patches 20–29 the commit links point to individual A/B measurements. The [per-patch chart](charts/paired-0.4.png) includes earlier comparisons with paired baselines. A gap means there was no separate measurement. Patches 20–29 share one [server suite](RECIPES.md#comparison-clawma-04-and-hyperflare-079) for SpeedBench, AgentPerf and cold prefill. The short decode test on patch 20 uses different prompts from SpeedBench.
 
 | # | Patch | Upstream PR | Original author | Switch | Measured effect (DGX Spark GB10, Qwen4-35B-A3B) | Accuracy |
 |---|---|---|---|---|---|---|
@@ -169,8 +213,18 @@ Every patch considered for the tree, whatever its status. Add a row whenever a p
 | 17 | MoE weighted reduction fused into the grouped GEMM | none (Clawma) | Joel Fernandes | with 16 | with 16: server 8k prefill +6.1% (3,913 -> 4,152), `llama-bench` 8k +6.6%, 4k +7.2%, decode unchanged | with 16: mean KLD vs BF16 0.0755 -> 0.0781 |
 | 18 | Loads of the fused MoE reduction in flight together (**not carried**) | none (Clawma) | Joel Fernandes | with 16 | reduction 0.96 -> 0.68 ms per call; `llama-bench` 4k -0.1%, 8k 0.0% against its revert | unchanged (same order) |
 | 19 | Conv state fused with BF16 activations | none (Clawma) | Joel Fernandes | always on (CUDA, BF16 activations) | server 8k prefill +6.9% (4,078 -> 4,359), `llama-bench` 4k and 8k +3.0% to +3.7%, SpeedBench C=1 107.2 -> 108.4 | bit-exact |
+| 20 | Wake the queue worker only for pending work [`dfe0106ab`](https://github.com/joelagnel/llama.cpp/commit/dfe0106aba87d350687d2d7405517dfcf3bf403f) | none (Clawma) | Joel Fernandes | automatic (server) | short decode +6.3%, time per round -4.1% | 3/3 greedy outputs and draft counts matched |
+| 21 | Skip zero BF16 key residuals [`bde3762df`](https://github.com/joelagnel/llama.cpp/commit/bde3762df1847061baca4b187b917cfc84f681fa) | none (Clawma) | Joel Fernandes | automatic (BF16 GDN) | 4k +0.65%, 8k +1.08% prefill | bit-exact, 112/112 GDN cases |
+| 22 | Split GDN heads into three value slices [`9d854642b`](https://github.com/joelagnel/llama.cpp/commit/9d854642b33ff3fcf2dd7f5e4181257d4fa4747b) | none (Clawma) | Joel Fernandes | automatic (GDN with idle SMs) | 4k +1.95%, 8k +2.19% prefill | bit-exact, 112/112 GDN cases |
+| 23 | Prefetch the next GDN chunk [`9d0c32ad6`](https://github.com/joelagnel/llama.cpp/commit/9d0c32ad6d2e3bb089a8952201a80457a968dcac) | none (Clawma) | Joel Fernandes | automatic (GDN slices) | 4k +0.54%, 8k +0.36% prefill | bit-exact, 112/112 GDN cases |
+| 24 | Invert the GDN chunk matrix with half a warp per row [`395afa011`](https://github.com/joelagnel/llama.cpp/commit/395afa01198d41e0b63935dcd768efe29f96a341) | none (Clawma) | Joel Fernandes | automatic (GDN slices) | 4k +0.39%, 8k +0.50% prefill | bit-exact, 112/112 GDN cases |
+| 25 | Fuse the GDN gated output norm [`e9c10c77c`](https://github.com/joelagnel/llama.cpp/commit/e9c10c77cbbb06ad73657a7ae7d61fc2ff76f750) | none (Clawma) | Joel Fernandes | automatic (GDN with a sigmoid gate) | 4k +3.60%, 8k +3.53% prefill | mean KLD unchanged |
+| 26 | Fuse shared-expert sigmoid, multiply and add [`01da0f368`](https://github.com/joelagnel/llama.cpp/commit/01da0f368f6d9448700912f3eb854adc3ccdab23) | none (Clawma) | Joel Fernandes | automatic (shared experts) | 4k +0.75%, 8k +0.79% prefill | mean KLD unchanged |
+| 27 | Read the BF16 attention gate in place [`e8f1d70b9`](https://github.com/joelagnel/llama.cpp/commit/e8f1d70b9c1f96c43dff2c96221b7a30e74c4881) | none (Clawma) | Joel Fernandes | automatic (BF16 attention gate) | 4k +1.02%, 8k +0.91% prefill | mean KLD unchanged |
+| 28 | Fuse BF16 RMS normalization and scaling [`7d64f8733`](https://github.com/joelagnel/llama.cpp/commit/7d64f873321beebc8e8afe4e7aedfcc1de61ea3c) | none (Clawma) | Joel Fernandes | automatic (BF16 activations) | 4k +0.78%, 8k +0.56% prefill | mean KLD unchanged |
+| 29 | Combine QSA padding and the RoPE copy [`61b30e9e1`](https://github.com/joelagnel/llama.cpp/commit/61b30e9e115e708a0d17efa17b5057f91dfc37c2) | none (Clawma) | Joel Fernandes | automatic (padded RoPE output) | 4k +0.61%, 8k +0.74% prefill | mean KLD unchanged for the combined build |
 
-All five together (no BF16), against upstream master: SpeedBench C=1 per user 91.3 -> 107.8 tok/s, C=4 aggregate 91.4 -> 179.0, C=16 218.1 -> 275.0; AgentPerf single replay output 94.9 -> 111.6 tok/s, end-to-end 67.2 -> 75.4; four parallel replays 94.8 -> 100.5; cold 8k prefill 2,006 -> 2,098. Perplexity ratio against stock master 1.00069 +/- 0.00025, mean KLD about 0. Full tables in [RECIPES.md](RECIPES.md) and [BASELINE.md](BASELINE.md).
+**Clawma 0.1 with BF16 disabled against upstream master.** SpeedBench C=1 per user 91.3 -> 107.8 tok/s, C=4 aggregate 91.4 -> 179.0, C=16 218.1 -> 275.0; AgentPerf single replay output 94.9 -> 111.6 tok/s, end-to-end 67.2 -> 75.4; four parallel replays 94.8 -> 100.5; cold 8k prefill 2,006 -> 2,098. Perplexity ratio against stock master 1.00069 +/- 0.00025, mean KLD about 0. Full tables in [RECIPES.md](RECIPES.md) and [BASELINE.md](BASELINE.md).
 
 ## 1. Ragged ubatches for GDN hybrid models
 
@@ -291,6 +345,7 @@ All five together (no BF16), against upstream master: SpeedBench C=1 per user 91
 - Test: `test-backend-ops -o MUL_MAT_ID` NVFP4 cases 103/103 with the path enabled.
 - Performance on NVFP4-HQ: `llama-bench` 8k prefill 4,254 -> 4,367 (+2.7%), 4k +3.0%, decode unchanged. Server, back to back against section 10 only: cold 8k prefill 3,484 -> 3,547 (+1.8%), AgentPerf single 80.7 -> 79.9 and SpeedBench C=1 108.5 -> 108.2 (noise). Profile per 4,096-token ubatch: grouped gate/up 66 ms plus 18 ms of epilogue; the expert down projection (Q8_0 MMQ, 124 ms) is now the largest expert cost.
 - Accuracy: mean KLD against BF16 0.0636, against 0.0645 for the MMQ NVFP4 path; both quantize the activations to FP4. The 0.073 that got the first version dropped (2026-12-21) was judged against the noise floor, not against the MMQ NVFP4 path, which also quantizes the activations to FP4; side by side the two match, so it is the FP4-activation loss, not a kernel defect ([qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2)).
+- [Retest with all 0.4 patches](RECIPES.md#grouped-nvfp4-retest-on-04) on the same binary, three interleaved pairs. Enabling the flag raised cold prefill from 4,579 to 4,690 tok/s (+2.42%, 3/3). SpeedBench C=1 changed by +0.67%, AgentPerf output by -0.72% and end to end by -0.37%, all within observed variability. Keep it for prefill. The earlier row for patch 11 in the chart uses the original comparison.
 - Next: fold the GLU into the GEMM epilogue (about 2% of prefill). The faster expert down projection is sections 16 and 17.
 
 ## 12. Overlapped loads in the fused hc_up matmul
@@ -467,7 +522,7 @@ Each PR applied alone on the `clawma-0.1` tip (`b8a06d043`) and built the same w
 | Decode `tg128`, Recipe B | 57.1 tok/s | -0.4% | -1.1% | -1.2% |
 
 - #34310 pipelines the expert matmuls only up to 128 tokens per expert, so it helps at `-ub 1024` and does nothing at Recipe B's 4096, which is faster without it. It does not apply to NVFP4.
-- #34808 fuses only F32 activations, so it does nothing with `--act-type bf16`. A BF16 port would be worth about 2%.
+- #34808 fuses only F32 activations, so it does nothing with `--act-type bf16`. [Patch 25](#changes-in-clawma-04) handles the BF16 gate and gained 3.53% at 8k in the 0.4 series.
 - #33351 changes nothing measurable on GB10. Its upstream diff no longer applies; the measured port is the same one-line change.
 
 None is applied: no PR changes Recipe B by more than noise.

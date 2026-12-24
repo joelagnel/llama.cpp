@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B results: clawma-0.1, upstream llama.cpp and HyperFlare
 
-DGX Spark (GB10, sm_121a, 121 GB unified memory, CUDA 13.0). Measured 2026-12-21 to 2026-12-22. Single runs with default sampling, except [Sampling and probabilistic drafts](#sampling-and-probabilistic-drafts); run-to-run noise is 1 to 4%. The tables are for clawma-0.1 unless a row says otherwise. Later builds: the cold prefill of each step in [RECIPES.md](../RECIPES.md#cold-prefill), clawma-0.3 in [RELEASE.md](../RELEASE.md#clawma-03-2026-12-23).
+DGX Spark (GB10, sm_121a, 121 GB unified memory, CUDA 13.0). Measured 2026-12-21 to 2026-12-22. Single runs with default sampling, except [Sampling and probabilistic drafts](#sampling-and-probabilistic-drafts); run-to-run noise is 1 to 4%. The tables are for clawma-0.1 unless a row says otherwise. Later builds: the cold prefill of each step in [RECIPES.md](../RECIPES.md#cold-prefill), clawma-0.3 in [RELEASE.md](../RELEASE.md#clawma-03-2026-12-23) and [clawma-0.4 vs. HyperFlare 0.7.9](../RECIPES.md#comparison-clawma-04-and-hyperflare-079).
 
 ## Table of Contents
 

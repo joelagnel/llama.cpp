@@ -2,11 +2,11 @@
 
 A llama.cpp fork: an optimized, well-understood llama.cpp tree and the harness around it. It closely tracks upstream master, carries out-of-tree PRs and kernel work until they land upstream, and measures every change. Current focus: **Qwen4-35B-A3B on a DGX Spark (GB10, sm_121a)**.
 
-Start here: [RELEASE.md](RELEASE.md) for what the current release (clawma-0.3) contains, [RECIPES.md](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended) to build and run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in. Every documentation file is listed in the [documentation index](#documentation-index).
+Start here: [RELEASE.md](RELEASE.md) for what the current release (clawma-0.4) contains, [RECIPES.md](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended) to build and run it, [PATCHES.md](PATCHES.md) for what is in the tree, [METHODOLOGY.md](METHODOLOGY.md) for how changes get in. Every documentation file is listed in the [documentation index](#documentation-index).
 
 Two goals:
 
-1. **A trustworthy baseline.** Every change in the tree carries measured SpeedBench and AA AgentPerf numbers and a perplexity/KL-divergence accuracy block in its commit message, so any state of the tree can be compared with any other.
+1. **A trustworthy baseline.** The 0.4 optimization commits report their individual interleaved measurements and correctness checks. The release notes compare the combined server builds.
 2. **A starting point for agent self-improvement loops.** The harness, the per-op profiling method, the list of ideas already tried (and why they failed) and the acceptance rules are written down so an agent can enter a measure, profile, change, verify, accept loop without rediscovering them. See [AGENTS.md](AGENTS.md).
 
 Later the same suite is meant to feed a dashboard of state-of-the-art models, to keep llama.cpp in good shape as new models land.
@@ -21,9 +21,9 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 | Build and run the recommended configuration | [RECIPES.md, Recipe B](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended), then [qwen4/SERVING.md](qwen4/SERVING.md#server-settings) |
 | Run it as an always-on provider | [qwen4/SERVING.md](qwen4/SERVING.md) |
 | Pick a checkpoint | [CHECKPOINTS.md](CHECKPOINTS.md), accuracy in [qwen4/RESULTS.md](qwen4/RESULTS.md#accuracy-against-bf16-wikitext-2) |
-| Know what is in the tree and why | [PATCHES.md](PATCHES.md) ([inventory](PATCHES.md#inventory), [summary](PATCHES.md#summary)) |
+| Know what is in the tree and why | [PATCHES.md](PATCHES.md) ([inventory](PATCHES.md#inventory), [summary](PATCHES.md#summary), [benchmarks by patch](PATCHES.md#benchmark-changes-by-patch)) |
 | Know every setting tried and the measurement behind it | [RECIPES.md, configuration ledger](RECIPES.md#configuration-ledger) |
-| Compare with upstream llama.cpp and HyperFlare | [qwen4/RESULTS.md](qwen4/RESULTS.md), [RECIPES.md](RECIPES.md#comparison-clawma-03-and-hyperflare-079) |
+| Compare with upstream llama.cpp and HyperFlare | [qwen4/RESULTS.md](qwen4/RESULTS.md), [RECIPES.md](RECIPES.md#comparison-clawma-04-and-hyperflare-079) |
 | See where prefill time goes | [qwen4/RESULTS.md](qwen4/RESULTS.md#where-prefill-time-goes-recipe-b), [BASELINE.md](BASELINE.md) |
 | Pick the next optimization | [PATCHES.md candidates](PATCHES.md#candidates-not-applied), then [DEADENDS.md](DEADENDS.md) |
 | Measure a change | [TOOLS.md](TOOLS.md), [AGENTS.md](AGENTS.md), [METHODOLOGY.md](METHODOLOGY.md) |
@@ -32,8 +32,8 @@ Later the same suite is meant to feed a dashboard of state-of-the-art models, to
 
 | File | What it is |
 |---|---|
-| [RELEASE.md](RELEASE.md) | Release notes: clawma-0.3, clawma-0.2 and clawma-0.1, with changes, recommended configuration, results, hardware scope and known issues |
-| [RECIPES.md](RECIPES.md) | Build (with CUTLASS), checkpoints, the llama-server recipes (the deployed clawma-0.3 configuration, the most accurate one on Q4_K_XL, and the frozen Recipe A), the configuration ledger, and the comparisons with upstream llama.cpp and HyperFlare |
+| [RELEASE.md](RELEASE.md) | Release notes: clawma-0.4, clawma-0.3, clawma-0.2 and clawma-0.1, with changes, recommended configuration, results, hardware scope and known issues |
+| [RECIPES.md](RECIPES.md) | Build (with CUTLASS), checkpoints, the llama-server recipes (Recipe B for clawma-0.4, the most accurate one on Q4_K_XL, and the frozen Recipe A), the configuration ledger, and the comparisons with upstream llama.cpp and HyperFlare |
 | [PATCHES.md](PATCHES.md) | Inventory of every patch considered (applied, already upstream, candidates not applied, dropped), and for each applied one: upstream PR link, author, what it does, how to enable it, its measured effect and accuracy |
 | [qwen4/RESULTS.md](qwen4/RESULTS.md) | Qwen4-35B-A3B results: performance of Clawma, upstream llama.cpp and HyperFlare, speculative decoding statistics, where prefill time goes, accuracy against BF16, AA accuracy battery, draft model study |
 | [qwen4/SERVING.md](qwen4/SERVING.md) | Running Qwen4-35B-A3B as an always-on provider: server flags, PLE table and `--load-mode` (vs HyperFlare's `--embedding-table-storage`), memory budget, client `maxTokens`, slots |

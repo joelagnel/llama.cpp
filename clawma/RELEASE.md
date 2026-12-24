@@ -2,6 +2,10 @@
 
 ## Table of Contents
 
+- [clawma-0.4 (2026-12-23)](#clawma-04-2026-12-23)
+  - [Server results on GB10](#server-results-on-gb10)
+  - [Changes since clawma-0.3](#changes-since-clawma-03)
+  - [Validation and scope](#validation-and-scope)
 - [clawma-0.3 (2026-12-23)](#clawma-03-2026-12-23)
   - [Highlights](#highlights)
   - [Changes since clawma-0.2](#changes-since-clawma-02)
@@ -20,6 +24,68 @@
   - [Hardware scope](#hardware-scope-1)
   - [Known issues and open items](#known-issues-and-open-items-1)
 - [clawma-0.1 (2026-12-22)](#clawma-01-2026-12-22)
+
+## clawma-0.4 (2026-12-23)
+
+Qwen4-35B-A3B on DGX Spark. Use [Recipe B](RECIPES.md#recipe-b-nvfp4-hq-with-mxfp8-recommended) with the same model, draft and flags as 0.3. The base remains llama.cpp `06a0bf671`. The release tag is `clawma-0.4` on branch `clawma-0.1`.
+
+### Server results on GB10
+
+Single-user decode reached **113.0 tok/s** (+1.8% vs. 0.3). Cold prefill reached **4,774 tok/s** (+10.6%). That puts 0.4 at 76% of HyperFlare on single-user decode, 66% on cold prefill and 85% on AgentPerf end to end.
+
+| Test | 0.3 | 0.4 | Change vs. 0.3 | HyperFlare 0.7.9 | 0.4 / HyperFlare |
+|---|---:|---:|---:|---:|---:|
+| SpeedBench C=1, per user | 110.9 | 113.0 | +1.8% | 148.7 | 76% |
+| SpeedBench C=1, median TTFT (ms) | 255 | 245 | -3.9% | 77 | — |
+| SpeedBench C=4, aggregate | — | 197.7 | — | 293.9 | 67% |
+| SpeedBench C=16, aggregate | — | 306.5 | — | 528.8 | 58% |
+| AgentPerf single, end to end | 84.5 | 86.7 | +2.6% | 102.0 | 85% |
+| AgentPerf single, output | 111.4 | 113.3 | +1.7% | 118.4 | 96% |
+| AgentPerf single, median TTFT (ms) | 415 | 401 | -3.2% | 176 | — |
+| AgentPerf four replays, aggregate | — | 127.4 | — | 159.5 | 80% |
+| Cold 8k prefill | 4,319 | 4,774 | +10.6% | 7,197 | 66% |
+
+Rates are tokens/s unless marked. The 0.3 rerun covered single-slot tests only. These are single runs in one session, with 1–4% typical variation. The C=1 decode and single replay gains fall within that range. See [measurement settings](RECIPES.md#comparison-clawma-04-and-hyperflare-079) for the clients, workloads and server configurations.
+
+![Annotated history of cold prefill, AgentPerf, SpeedBench and time to first token by change](charts/history-0.4.png)
+
+Each column groups changes measured in one build. The history starts with the [day-zero upstream build](BASELINE.md#single-request). Blue columns mark previous releases, green marks 0.4 and orange marks HyperFlare. The starred 0.3 concurrency numbers come from the prior comparison. Earlier points span different sessions, sampling settings and weight formats.
+
+### Changes since clawma-0.3
+
+**20. Queue yield** ([`dfe0106ab`](https://github.com/joelagnel/llama.cpp/commit/dfe0106aba87d350687d2d7405517dfcf3bf403f)). The server now wakes its queue worker only for pending work during a yield. Across four interleaved pairs with three probabilistic drafts, decode time fell from 28.61 to 27.44 ms per round (-4.1%). The short coding workload rose from 109.25 to 116.15 tok/s (+6.3%), helped by higher draft acceptance. Both `/metrics` and `/slots` remained responsive during streaming.
+
+Nine CUDA optimizations raised `llama-bench` prefill from 5,497 to 6,088 tok/s at 4k (+10.75%) and from 5,335 to 5,881 at 8k (+10.22%). The full stack won all 12 comparisons in six interleaved pairs. Each row below compares one patch with its predecessor over four interleaved pairs. The combined gain was measured separately.
+
+| Patch | Commit | 4k prefill | 8k prefill |
+|---|---|---:|---:|
+| 21. Skip zero BF16 key residuals | [`bde3762df`](https://github.com/joelagnel/llama.cpp/commit/bde3762df1847061baca4b187b917cfc84f681fa) | +0.65% | +1.08% |
+| 22. Split GDN heads into three value slices | [`9d854642b`](https://github.com/joelagnel/llama.cpp/commit/9d854642b33ff3fcf2dd7f5e4181257d4fa4747b) | +1.95% | +2.19% |
+| 23. Prefetch the next GDN chunk | [`9d0c32ad6`](https://github.com/joelagnel/llama.cpp/commit/9d0c32ad6d2e3bb089a8952201a80457a968dcac) | +0.54% | +0.36% |
+| 24. Invert the GDN chunk matrix with half a warp per row | [`395afa011`](https://github.com/joelagnel/llama.cpp/commit/395afa01198d41e0b63935dcd768efe29f96a341) | +0.39% | +0.50% |
+| 25. Fuse the GDN gated output norm | [`e9c10c77c`](https://github.com/joelagnel/llama.cpp/commit/e9c10c77cbbb06ad73657a7ae7d61fc2ff76f750) | +3.60% | +3.53% |
+| 26. Fuse shared-expert sigmoid, multiply and add | [`01da0f368`](https://github.com/joelagnel/llama.cpp/commit/01da0f368f6d9448700912f3eb854adc3ccdab23) | +0.75% | +0.79% |
+| 27. Read the BF16 attention gate in place | [`e8f1d70b9`](https://github.com/joelagnel/llama.cpp/commit/e8f1d70b9c1f96c43dff2c96221b7a30e74c4881) | +1.02% | +0.91% |
+| 28. Fuse BF16 RMS normalization and scaling | [`7d64f8733`](https://github.com/joelagnel/llama.cpp/commit/7d64f873321beebc8e8afe4e7aedfcc1de61ea3c) | +0.78% | +0.56% |
+| 29. Combine QSA padding and the RoPE copy | [`61b30e9e1`](https://github.com/joelagnel/llama.cpp/commit/61b30e9e115e708a0d17efa17b5057f91dfc37c2) | +0.61% | +0.74% |
+
+The [patch list](PATCHES.md#summary) records accuracy and the conditions for each change. The [benchmark table](PATCHES.md#benchmark-changes-by-patch) compares workloads side by side. The yield test measured short decode. The CUDA tests measured prompt processing. SpeedBench, cold server prefill and AgentPerf were measured on the combined build, so the single-patch rows only show the workloads tested individually.
+
+Moving the QSA query pad alone was neutral. It ships with the RoPE fusion that uses it. [PATCHES.md](PATCHES.md#changes-in-clawma-04) gives the individual baselines, means, relative standard deviations and control runs.
+
+Use the paired chart to prioritize patches. Each point uses the baseline measured alongside that change. For example, the hyper-connection load overlap and dense weight cache together gained 3.48% on server prefill and only 0.15% on AgentPerf end to end (81.16 to 81.28 tok/s). Small differences in a single pair can come from sampling variation.
+
+![Percentage change in throughput against the corresponding baseline for each optimization](charts/paired-0.4.png)
+
+**Grouped NVFP4 stays enabled in Recipe B.** In a [separate 0.4 retest](RECIPES.md#grouped-nvfp4-retest-on-04), cold prefill rose 2.42% across three interleaved pairs, winning all three. AgentPerf end to end varied by +1.28%, -4.19% and +1.89% (ratio of means -0.37%). The slower replay needed 553 extra decode rounds as draft acceptance fell. Time per round changed by less than 0.3% in each pair.
+
+The queue yield fix and the GDN gated output norm are good first candidates for upstream review. Both have repeatable individual measurements and tests, and neither requires a new serving flag. See [how to reproduce the charts](TOOLS.md#benchmark-charts).
+
+### Validation and scope
+
+- On an RTX PRO 6000, 0.3 and 0.4 both measured mean KLD 0.076114 against BF16, perplexity 6.202695 and 89.386% top-token agreement. We used 12 chunks of 2,048 tokens and `-b 2048 -ub 2048`. The AA accuracy result below applies to 0.3.
+- CUDA backend tests passed for the GDN and fusion paths. All 521 server component assertions passed. The queue fix preserved greedy outputs and draft counts on three prompts.
+- The queue change applies to the server across backends. The CUDA gains were measured on GB10. Leave `GGML_CUDA_GDN_SM_COUNT` unset so the kernel uses the device's SM count.
 
 ## clawma-0.3 (2026-12-23)
 
